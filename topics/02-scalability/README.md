@@ -7,6 +7,7 @@ The key words are *by adding resources*. A fast system is not necessarily scalab
 **After this topic you should be able to:**
 - Estimate load and capacity with back-of-envelope maths, and explain *why* a system stops scaling (Little's Law, Amdahl, USL).
 - Choose between vertical and horizontal scaling, and explain the AKF scale cube (clone, split by function, split by data).
+- Classify a problem (read heavy, write heavy, CPU, IO or memory bound, spiky or steady) and pick strategies that fit it.
 - Explain how to scale the **stateless tier** (load balancers, autoscaling) and the **stateful tier** (replicas, partitioning, sharding, cells).
 - Tell five real stories: how Shopify, Notion, Figma, Discord and Instagram scaled, and how Slack and Roblox broke under load.
 - Run Snip with 3 replicas behind a load balancer and measure what happens.
@@ -15,11 +16,12 @@ The key words are *by adding resources*. A fast system is not necessarily scalab
 
 ## Table of contents
 1. [Concept in depth](#1-concept-in-depth)
-2. [Real products](#2-real-products)
-3. [Production incidents](#3-production-incidents)
-4. [Interview angle](#4-interview-angle)
-5. [Build piece: Snip stage 02](#5-build-piece-snip-stage-02)
-6. [Sources](#6-sources)
+2. [Factors to consider](#2-factors-to-consider)
+3. [Real products](#3-real-products)
+4. [Production incidents](#4-production-incidents)
+5. [Interview angle](#5-interview-angle)
+6. [Build piece: Snip stage 02](#6-build-piece-snip-stage-02)
+7. [Sources](#7-sources)
 
 ---
 
@@ -50,7 +52,7 @@ in-flight requests = arrival rate × time in system
 
 If Snip serves **10,000 req/s** at **50 ms** average latency, it has **500 requests in flight** at any moment. If each app worker handles one request at a time, you need at least 500 workers, plus headroom.
 
-The dangerous corollary: **if latency doubles (a slow dependency), the concurrency you need doubles too**, even though traffic did not change. Thread pools and connection pools then exhaust, and the slowdown turns into an outage. This is exactly what happened to Slack in 2021 (see [§3.1](#31-slack-january-4-2021-autoscaling-into-a-saturated-network)).
+The dangerous corollary: **if latency doubles (a slow dependency), the concurrency you need doubles too**, even though traffic did not change. Thread pools and connection pools then exhaust, and the slowdown turns into an outage. This is exactly what happened to Slack in 2021 (see [§4.1](#41-slack-january-4-2021-autoscaling-into-a-saturated-network)).
 
 #### Amdahl's Law: the serial part caps you
 
@@ -162,7 +164,7 @@ Then scale on the X-axis behind a load balancer.
 
 **Load balancing basics** (covered more deeply in Topics 03 and 04):
 - **L4** (TCP) is fast and protocol-agnostic. **L7** (HTTP) can route by path or header, terminate TLS and retry.
-- Algorithms: round robin, least connections, and **consistent hashing** (to pin a key to a node, as Discord's data services do for request coalescing, see [§2.4](#24-discord-hot-partitions-request-coalescing-and-a-database-swap)).
+- Algorithms: round robin, least connections, and **consistent hashing** (to pin a key to a node, as Discord's data services do for request coalescing, see [§3.4](#34-discord-hot-partitions-request-coalescing-and-a-database-swap)).
 - Health checks remove dead nodes. Watch out: if *every* node looks unhealthy, many load balancers enter "panic mode" and send traffic to all of them anyway. Slack relied on this during its 2021 outage.
 
 **Autoscaling:**
@@ -234,9 +236,174 @@ Sharding spreads *keys*. It does not help when **a single key** is hot. Fixes, i
 
 ---
 
-## 2. Real products
+## 2. Factors to consider
 
-### 2.1 Shopify: pods (cells) for scale *and* isolation
+> Use this section in an interview to **diagnose before you design**, at every level: application, traffic, data, infrastructure, operations, team and business. The same "scale it" question has very different answers for a read-heavy URL shortener, a write-heavy metrics pipeline and a CPU-heavy video encoder. Classify the problem first, then pick the strategy.
+
+### 2.1 Think in levels, not just the application
+
+Scaling problems rarely live in one place. Slack's 2021 outage started in the **network**, was made worse by **application** autoscaling signals, and dragged on because of **operations** (monitoring lived behind the failing network). Walk through every level:
+
+```mermaid
+flowchart TB
+    subgraph L1["1. Application and workload"]
+        A1[Read / write / CPU / IO / memory / connections]
+        A2[State: where does it live?]
+    end
+    subgraph L2["2. Traffic"]
+        T1[Volume, peak-to-average, spikes, geography]
+    end
+    subgraph L3["3. Data"]
+        D1[Size, growth, skew, access pattern]
+        D2[Latency and consistency needs]
+    end
+    subgraph L4["4. Infrastructure and network"]
+        I1[Hardware ceilings, network, managed-service and cloud limits]
+    end
+    subgraph L5["5. Operations and cost"]
+        O1[Deploys, observability, on-call, cost per request]
+    end
+    subgraph L6["6. Team and business"]
+        B1[Team skills and size, SLAs, compliance, time to market]
+    end
+    L1 --> L2 --> L3 --> L4 --> L5 --> L6
+```
+
+**Questions to ask the interviewer, in this order:**
+1. **Application:** What's the read-to-write ratio and the hottest operation? Is the work mostly waiting or mostly computing? Is there per-user or per-session state?
+2. **Traffic:** What's the peak-to-average ratio? Are peaks predictable (a sale, a match) or viral? Where are the users?
+3. **Data:** How much, how fast does it grow, is access skewed? What latency do users need, and how stale can a read be?
+4. **Infrastructure:** Cloud or own hardware? Any known provider limits or single shared components?
+5. **Operations:** How often do we deploy? What availability target (SLO)? Budget per request?
+6. **Team and business:** Team size and skills? Compliance or data-residency rules? Deadline?
+
+You won't get answers to all of them. Asking two or three, and stating assumptions for the rest, is what signals seniority.
+
+### 2.2 Workload type: what resource runs out first?
+
+| Workload | How to recognise it | Strategies that fit | Watch out for | Real example |
+|---|---|---|---|---|
+| **Read heavy** (reads ≫ writes) | Read:write of 10:1 or more; DB CPU spent on `SELECT`s | Caching (app, Redis, CDN), read replicas, denormalised read models, request coalescing | Stale reads, cache stampedes, replication lag | Discord message history: request coalescing in front of the DB ([§3.4](#34-discord-hot-partitions-request-coalescing-and-a-database-swap)) |
+| **Write heavy** | High insert/update rate; DB IOPS, WAL or lock waits climb | Sharding by a write-spreading key, batching, append-only logs, queues to absorb bursts, LSM-tree stores (Cassandra, ScyllaDB) | Hot partitions, cross-shard transactions, write amplification | Figma: highest-write tables would exceed RDS max IOPS, so they sharded ([§3.3](#33-figma-from-one-postgres-to-vertical-partitions-to-horizontal-shards)) |
+| **CPU (compute) bound** | CPU near 100%, latency rises with load even with fast dependencies | Horizontal scale of workers, async job queues, autoscale on CPU, precompute, more efficient code or language | Scaling cost is roughly linear, so efficiency matters | Video transcoding, image resizing, ML inference |
+| **IO bound** (waiting on DB, network, disk) | Low CPU but high latency; many threads blocked; pools exhausted | Async/non-blocking IO, connection pooling, caching, timeouts, fix the downstream bottleneck | **CPU-based autoscaling misreads it**: low CPU means "waiting", not "idle" | Slack 2021: threads waited on a lossy network, CPU fell, autoscaler scaled down ([§4.1](#41-slack-january-4-2021-autoscaling-into-a-saturated-network)) |
+| **Memory bound** | Big working sets, GC pauses, OOM kills, swap | Partition the data across nodes, off-heap or GC-free runtimes, smaller objects, eviction policies | Large heaps give long GC pauses | Discord: JVM GC pauses on Cassandra, moved to ScyllaDB (no GC) ([§4.3](#43-discord-chronic-hot-partitions-and-gc-pauses-a-slow-burn-incident)) |
+| **Connection heavy** (long-lived connections) | Many idle sockets (WebSockets, push), file-descriptor limits, memory per connection | Dedicated gateway tier, event-loop servers, raise OS limits, consistent-hash routing for affinity | Reconnect storms after a deploy or outage | Chat, live sports scores, multiplayer games |
+
+Most real systems are a mix. Name the **dominant** one for the hot path, and say what the second one is.
+
+### 2.3 Traffic shape: when does load arrive?
+
+| Shape | Strategy | Real example |
+|---|---|---|
+| **Steady** | Right-size, scale up first; little autoscaling needed | Internal APIs, batch pipelines |
+| **Daily cycle** | Reactive or scheduled autoscaling | Most consumer apps |
+| **Predictable spikes** (sale, match, Monday morning) | **Pre-scale before the event**; pre-warm caches and managed services; load test at that peak | Slack now asks AWS to pre-scale Transit Gateways before holidays ([§4.1](#41-slack-january-4-2021-autoscaling-into-a-saturated-network)) |
+| **Unpredictable spikes** (viral content) | Headroom, queues to absorb bursts, load shedding, rate limits, CDN for hot content | A viral link in Snip; the World Cup final spikes on Discord |
+| **Recovery surge** (everyone returns after an outage) | Gradual re-admission, jittered retries, warm caches before opening traffic | Roblox let players back in roughly 10% steps ([§4.2](#42-roblox-october-2831-2021-a-73-hour-outage-from-contention-in-the-control-plane)) |
+
+### 2.4 Data: how big, how fast, how skewed?
+
+| Factor | Question | If yes, consider |
+|---|---|---|
+| **Size** | Will it outgrow one machine's disk or RAM? | Vertical partitioning, then sharding; tiered storage for cold data |
+| **Growth rate** | Will it double in a year? | Plan sharding early (it takes months); use logical shards ≫ physical |
+| **Operational limits** | Are vacuum, backups, index builds or schema migrations getting slow? | These are early warning signs: Notion's VACUUM stalls and TXID risk ([§4.4](#44-notion-and-figma-scaling-limits-that-show-up-as-operational-pain-not-outages)) |
+| **Skew** | Do a few keys get most of the traffic? | Caching, coalescing, key splitting; sharding alone won't help |
+| **Access pattern** | Point lookups, range scans or "search everything"? | Point: hash sharding. Range: range sharding. Search: a separate search index |
+| **Hot vs cold** | Is recent data read far more than old data? | Time-based partitions; keep hot data in fast storage |
+
+### 2.5 Latency and consistency requirements
+
+| Requirement | What it allows | What it rules out |
+|---|---|---|
+| **Low latency** (user waits, < ~100 ms) | Caches, edge/CDN, precomputation | Synchronous calls to many services, cross-region round trips |
+| **Staleness is fine** (feeds, counts, analytics) | Read replicas, aggressive caching, async processing, eventual consistency | Nothing much: this is the easiest case to scale |
+| **Strong consistency** (payments, inventory, unique usernames) | Single leader per key, transactions within a shard | Serving from replicas or caches without care; cross-shard transactions are expensive |
+| **Work can finish later** (emails, thumbnails, analytics) | Queues and background workers | Nothing: move it off the request path |
+
+The more staleness you can accept, the more scaling options you have. Say this out loud in interviews; Topic 05 goes deep on it.
+
+### 2.6 State: where does it live?
+
+| Kind of state | Strategy |
+|---|---|
+| **None in the app** (ideal) | Any server serves any request; round-robin load balancing; trivial autoscaling |
+| **Session state** | Move it to signed tokens or Redis; avoid sticky sessions if you can |
+| **In-memory state that must stay together** (a chat room, game match, document being edited) | Route by key with consistent hashing so one node owns it; plan for rebalancing when nodes join or leave |
+| **Durable state** (database) | The real scaling problem: the ladder in [§1.6](#16-scaling-the-stateful-tier-the-hard-part) |
+
+### 2.7 Infrastructure and network
+
+| Factor | Question | Strategies that fit | Real example |
+|---|---|---|---|
+| **Hardware ceiling** | Is the largest available machine enough for the next 1–2 years? | If yes, scale up first. If no, plan partitioning now | Figma ran on AWS's largest physical Postgres instance before partitioning |
+| **Storage throughput (IOPS)** | Will writes exceed the disk or managed DB's IOPS cap? | Shard writes, batch, faster storage tier | Figma: write-heavy tables would exceed RDS max IOPS |
+| **Network bandwidth and packets** | Are payloads large or packet rates huge? | Compression, CDN, keep chatty services in the same zone, avoid unnecessary cross-VPC hops | Slack: an AWS Transit Gateway couldn't scale fast enough for the Monday packet surge |
+| **Network distance** | Cross-AZ or cross-region calls on the hot path? | Co-locate services and data; multi-region with local reads; edge caching | Cross-continent round trip ≈ 100–150 ms, which eats a latency budget alone |
+| **Managed-service and cloud limits** | Do quotas, rate limits or "auto-scaling" managed services have a ceiling or ramp speed? | Know the quotas, raise them ahead of peaks, ask the provider to pre-warm | Slack hit an AWS quota and asked for pre-emptive gateway scaling before holidays |
+| **OS limits** | File descriptors, ephemeral ports, conntrack tables? | Raise limits, connection pooling, keep-alive | Slack's provision-service hit the Linux open-files limit |
+| **Shared control plane** | Do discovery, config, scheduling or secrets systems scale with the fleet? | Separate clusters per critical workload, cache config locally, avoid circular dependencies | Roblox: one Consul cluster took everything down for 73 hours |
+| **Single shared component** | Is there one load balancer, primary DB, or queue everything goes through? | Remove it, replicate it, or partition it (the USL α term) | Shopify split shared datastores into pods |
+
+### 2.8 Operations and cost
+
+| Factor | Question | Strategies that fit | Real example |
+|---|---|---|---|
+| **Observability** | Can you see saturation per tier, and does monitoring survive the failure? | Track the four golden signals per tier; host monitoring outside the failing path | Slack and Roblox both lost visibility because monitoring depended on the broken component |
+| **Deploy and migration safety** | Can you change schemas and roll out safely at this size? | Feature flags, percentage rollouts, logical before physical changes, fast rollback | Figma rolled out sharding by percentage with rollback "within seconds" |
+| **Capacity planning** | Do you know your headroom before the next peak? | Load test at peak × safety factor; track growth trends | Notion sized 480 logical shards from IOPS and per-table limits |
+| **Recovery** | Can the system cold-start from zero? | Gradual re-admission, cache warming, tooling tested for cold start | Roblox's deploy tool was built for incremental changes, not a cold start |
+| **Cost per request** | Does cost grow linearly, or faster, with load? | Right-size, caching, spot or reserved capacity, efficient code; vertical scaling is often cheapest at small scale | Discord went from 177 Cassandra nodes to 72 ScyllaDB nodes with better latency |
+| **Operational load** | How many on-call pages does the current design generate? | Simpler designs, managed services, automation | Notion's on-call engineers "often woke up to database CPU spikes" |
+
+### 2.9 Team and business
+
+| Factor | Question | Strategies that fit | Real example |
+|---|---|---|---|
+| **Team size and skills** | Who will build and run this? | Small team: scale up, managed services, boring tech. Large team: split by function (Y-axis) so teams scale too | Figma stayed on Postgres partly to keep its Postgres expertise; Stack Overflow kept a small, tuned fleet |
+| **Availability target (SLA/SLO)** | 99.9% (~43 min/month down) or 99.99% (~4 min/month)? | Higher targets need redundancy, cells, multi-AZ or multi-region, which cost more | Shopify's pods limit how many shops one failure affects |
+| **Compliance and data residency** | Must data stay in a country or region (GDPR and similar)? | Partition by region (geo-sharding); region-aware routing | Becomes the shard key for some SaaS products |
+| **Multi-tenancy** | Are some customers far bigger than others? | Tenant-based sharding, cells/pods, per-tenant rate limits, move big tenants to dedicated capacity | Shopify pods; Notion sharding by workspace |
+| **Time to market** | Launch next month or build for 5 years? | Start simple, design so the next step is possible (stateless app, a natural shard key in the schema) | Notion's lesson: shard earlier, before the pain |
+| **Budget** | Is there a cost ceiling? | Trade latency or freshness for cost (more caching, async processing) | |
+
+### 2.10 Symptom → bottleneck → first fix
+
+Useful for "the system is slow under load, what do you do?" questions.
+
+| Symptom | Likely bottleneck | First thing to try |
+|---|---|---|
+| App CPU high, latency rising | Compute in the app tier | Scale out the app tier; profile hot code |
+| App CPU **low**, latency high, threads busy | A downstream dependency (DB, network, third party) | Find and fix the dependency; don't add app servers |
+| DB CPU high on reads | Read load | Cache, read replicas, fix missing indexes |
+| DB IOPS or lock waits high on writes | Write load | Batch, queue, shard |
+| One DB node or partition much hotter than others | Key skew (hot partition) | Cache/coalesce the hot key, split it |
+| "Too many connections" errors | Connection pool or DB connection limit | Pooler (PgBouncer), fewer connections per app instance |
+| Latency spikes at regular intervals | GC pauses, cron jobs, compaction | Tune or change runtime; move batch work off-peak |
+| Errors right after a deploy or outage | Cold caches, reconnect storm | Warm up, roll out gradually, jittered retries |
+
+### 2.11 Worked example: classifying Snip
+
+| Factor | Snip | So we use |
+|---|---|---|
+| Workload | **Read heavy** (~100:1), IO bound (DB lookups) | Stateless replicas (stage 02), cache redirects (Topic 06) |
+| Traffic | Daily cycle plus **viral spikes** on single links | Headroom, cache, rate limits (Topic 10) |
+| Data | Small rows, ~3 TB over 5 years, **skewed** (a few links get most clicks) | One Postgres for now; cache hot keys; shard by code later (Topic 07) |
+| Latency | Redirect must be fast | Cache and, later, edge |
+| Consistency | A new link must work at once; click counts can lag | Read-your-writes on create (Topic 05); async analytics (Topic 08) |
+| State | None in the app | Round-robin load balancing works |
+| Infrastructure | One Postgres is the shared component (α); single region | Fine for now; watch DB connections and IOPS |
+| Operations and cost | Hobby budget, one maintainer | Scale up first, managed Postgres, Docker Compose rather than Kubernetes |
+| Team and business | Solo learner; portfolio and teaching app | Keep code small and readable; each topic is one clear step |
+
+**Interview one-liner:** "Snip is a read-heavy, IO-bound, skewed workload with viral spikes and tolerance for stale analytics. So I'd keep the API stateless, put a cache in front of the database for redirects, push click tracking onto a queue, and only shard once data size or write volume demands it."
+
+---
+
+## 3. Real products
+
+### 3.1 Shopify: pods (cells) for scale *and* isolation
 
 - **Problem:** By 2015, "it was no longer possible to continue buying a larger database server." Shopify sharded MySQL, but code that looped over every shard meant **one shard outage made the action unavailable platform-wide**. Sharding fixed capacity but hurt resilience.
 - **Solution:** **Pods.** "A pod consists of a set of shops that live on a fully isolated set of datastores." Shared stateless resources (app servers, job workers, load balancers) talk to only one pod per unit of work. Cross-pod actions are not allowed.
@@ -255,7 +422,7 @@ flowchart LR
 
 Source: [Shopify Engineering, "A Pods Architecture To Allow Shopify To Scale" (2018)](https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale)
 
-### 2.2 Notion: application-level sharding of Postgres
+### 3.2 Notion: application-level sharding of Postgres
 
 - **Signals it was time:** on-call engineers "often woke up to database CPU spikes"; schema migrations became "unsafe and uncertain"; Postgres **VACUUM began to stall consistently**; and the looming risk of **transaction ID (TXID) wraparound** "would pose an existential threat."
 - **Shard key:** **workspace ID**, since each block belongs to exactly one workspace. Every table reachable from `block` was sharded with it.
@@ -265,7 +432,7 @@ Source: [Shopify Engineering, "A Pods Architecture To Allow Shopify To Scale" (2
 
 Source: [Notion, "Herding elephants: Lessons learned from sharding Postgres at Notion" (2021)](https://www.notion.com/blog/sharding-postgres-at-notion)
 
-### 2.3 Figma: from one Postgres to vertical partitions to horizontal shards
+### 3.3 Figma: from one Postgres to vertical partitions to horizontal shards
 
 - **Growth:** the database stack grew "almost 100x since 2020." In 2020 it was one Postgres on AWS's largest physical instance. By end of 2022: caching, read replicas and "a dozen vertically partitioned databases."
 - **Why vertical partitioning ran out:** some tables had "several terabytes and billions of rows"; vacuum hurt; the highest-write tables would exceed RDS's maximum IOPS; and vertical partitioning cannot split one table.
@@ -279,7 +446,7 @@ Source: [Notion, "Herding elephants: Lessons learned from sharding Postgres at N
 
 Source: [Figma, "How Figma's databases team lived to tell the scale" (2024)](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/)
 
-### 2.4 Discord: hot partitions, request coalescing and a database swap
+### 3.4 Discord: hot partitions, request coalescing and a database swap
 
 - **Scale:** from 12 Cassandra nodes storing billions of messages in 2017 to **177 nodes storing trillions** by early 2022.
 - **Partitioning:** messages are partitioned by **channel + time bucket**. A very busy channel in a large server becomes a **hot partition**, and with quorum reads the nodes holding it slowed down queries for everyone else.
@@ -299,7 +466,7 @@ flowchart LR
 
 Sources: [Discord, "How Discord Stores Trillions of Messages" (2023)](https://discord.com/blog/how-discord-stores-trillions-of-messages); earlier history in [Discord, "How Discord Stores Billions of Messages" (2017)](https://discord.com/blog/how-discord-stores-billions-of-messages)
 
-### 2.5 Instagram: logical shards and IDs that carry the shard
+### 3.5 Instagram: logical shards and IDs that carry the shard
 
 - Instagram sharded PostgreSQL into **thousands of logical shards** mapped onto far fewer physical servers, so shards could be moved without rehashing data.
 - To generate unique IDs across shards without a central service, each ID is a 64-bit integer: **41 bits of timestamp, 13 bits of logical shard ID, 10 bits of per-shard sequence.** IDs sort by time, and the shard is encoded in the ID itself, so no lookup is needed.
@@ -307,7 +474,7 @@ Sources: [Discord, "How Discord Stores Trillions of Messages" (2023)](https://di
 
 Source: [Instagram Engineering, "Sharding & IDs at Instagram" (2012)](https://instagram-engineering.com/1cf5a71e5a5c)
 
-### 2.6 Stack Overflow: the case for scaling up
+### 3.6 Stack Overflow: the case for scaling up
 
 A counterexample worth knowing for interviews. Stack Overflow served enormous traffic from a small number of powerful, heavily tuned servers, with a strong focus on caching and efficient queries, rather than a large microservice fleet.
 
@@ -317,9 +484,9 @@ Source: [Nick Craver, "Stack Overflow: The Architecture – 2016 Edition"](https
 
 ---
 
-## 3. Production incidents
+## 4. Production incidents
 
-### 3.1 Slack, January 4, 2021: autoscaling into a saturated network
+### 4.1 Slack, January 4, 2021: autoscaling into a saturated network
 
 **Context:** The first working day after the holidays. Holiday traffic had been low; Monday brought cold client caches and heavier data pulls than usual.
 
@@ -361,7 +528,7 @@ sequenceDiagram
 
 Source: [Slack Engineering, "Slack's Outage on January 4th 2021"](https://slack.engineering/slacks-outage-on-january-4th-2021/)
 
-### 3.2 Roblox, October 28–31, 2021: a 73-hour outage from contention in the control plane
+### 4.2 Roblox, October 28–31, 2021: a 73-hour outage from contention in the control plane
 
 **Context:** Roblox runs "over 18,000 servers and 170,000 containers" for about fifty million daily players. HashiCorp **Consul** provides service discovery, health checks, locking and a key-value store. Nomad and Vault depend on it, which made Consul "a single point of failure."
 
@@ -388,7 +555,7 @@ Source: [Slack Engineering, "Slack's Outage on January 4th 2021"](https://slack.
 
 Source: [Roblox, "Roblox Return to Service 10/28–10/31 2021"](https://about.roblox.com/newsroom/2022/01/roblox-return-to-service-10-28-10-31-2021)
 
-### 3.3 Discord: chronic hot partitions and GC pauses (a slow-burn incident)
+### 4.3 Discord: chronic hot partitions and GC pauses (a slow-burn incident)
 
 Not a single outage, but a recurring production problem worth studying because hot keys are an interview favourite.
 
@@ -399,7 +566,7 @@ Not a single outage, but a recurring production problem worth studying because h
 
 Source: [Discord, "How Discord Stores Trillions of Messages"](https://discord.com/blog/how-discord-stores-trillions-of-messages)
 
-### 3.4 Notion and Figma: scaling limits that show up as operational pain, not outages
+### 4.4 Notion and Figma: scaling limits that show up as operational pain, not outages
 
 Both companies describe warning signs that arrived *before* a visible outage. Learn to recognize them:
 
@@ -414,13 +581,13 @@ Both companies describe warning signs that arrived *before* a visible outage. Le
 
 ---
 
-## 4. Interview angle
+## 5. Interview angle
 
-### 4.1 Common questions and how to answer
+### 5.1 Common questions and how to answer
 
 **Q1. "How would you scale this system from 1,000 to 10 million users?"**
 
-Walk the ladder, and tie each step to a *measured* bottleneck:
+Start by classifying the problem with the [factors](#2-factors-to-consider) (2 minutes, out loud). Then walk the ladder, and tie each step to a *measured* bottleneck:
 1. Single server → separate the database from the app.
 2. Make the app stateless; add a load balancer and N replicas (X-axis).
 3. Add a cache for hot reads, and a CDN for static content.
@@ -446,7 +613,7 @@ Contention and coherency (USL). Name concrete examples: a single DB primary, glo
 **Q6. "How would you migrate a live database to a sharded one?"**
 Double-write → backfill → verify (dark reads, sampled comparisons) → gradual cut-over behind flags → keep a rollback path. Notion and Figma both followed this shape.
 
-### 4.2 Mistakes that cost points
+### 5.2 Mistakes that cost points
 - Jumping straight to microservices and Kafka for a system that fits on one machine. Do the estimate first.
 - Saying "add more servers" without saying what is shared between them.
 - Picking a shard key without checking the main query pattern, or ignoring hot keys.
@@ -454,7 +621,7 @@ Double-write → backfill → verify (dark reads, sampled comparisons) → gradu
 - Treating autoscaling as instant. Mention boot time, cold caches, and pre-scaling for known peaks.
 - Never mentioning cost. Senior answers weigh cost per request.
 
-### 4.3 Follow-ups an interviewer will push with
+### 5.3 Follow-ups an interviewer will push with
 - "What happens when one shard is 10x hotter than the rest?"
 - "How do you add shards later without downtime?" (Logical shards ≫ physical; consistent hashing.)
 - "How does a request know which shard to go to?" (Routing in app code, a proxy like Figma's DBProxy, or a router like Shopify's Sorting Hat.)
@@ -462,7 +629,7 @@ Double-write → backfill → verify (dark reads, sampled comparisons) → gradu
 
 ---
 
-## 5. Build piece: Snip stage 02
+## 6. Build piece: Snip stage 02
 
 **Goal:** prove the X-axis works. Run a stateless API as 3 replicas behind nginx, sharing one Postgres, and load test it.
 
@@ -500,7 +667,7 @@ python3 loadtest.py --url http://localhost:8080 --requests 5000 --concurrency 50
 
 ---
 
-## 6. Sources
+## 7. Sources
 
 1. Slack Engineering, "Slack's Outage on January 4th 2021." https://slack.engineering/slacks-outage-on-january-4th-2021/
 2. Roblox, "Roblox Return to Service 10/28–10/31 2021." https://about.roblox.com/newsroom/2022/01/roblox-return-to-service-10-28-10-31-2021

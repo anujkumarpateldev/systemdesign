@@ -25,12 +25,28 @@ Each technique: how it works, when to use it, what it costs.
 
 ---
 
-## 2. Real products
+## 2. Factors to consider
+How to diagnose a problem in this topic before choosing a design. Cover every level, and for each factor say which strategies fit:
+
+| Level | Factors |
+|---|---|
+| Application and workload | Read/write heavy, CPU/IO/memory bound, connection heavy, where state lives |
+| Traffic | Volume, peak-to-average, predictable vs viral spikes, geography |
+| Data | Size, growth, skew, access pattern, latency and consistency needs |
+| Infrastructure and network | Hardware ceilings, IOPS, bandwidth, distance, cloud/OS limits, shared control plane |
+| Operations and cost | Observability, deploy safety, capacity planning, recovery, cost per request |
+| Team and business | Team skills and size, SLA/SLO, compliance and data residency, tenants, time to market, budget |
+
+Finish with a **symptom → cause → first fix** table and a worked example applying the factors to Snip.
+
+---
+
+## 3. Real products
 For each company: what they did, why, and the outcome. Link the primary source.
 
 ---
 
-## 3. Production incidents
+## 4. Production incidents
 For each incident:
 
 - **Context:** the system and the scale.
@@ -42,19 +58,19 @@ For each incident:
 
 ---
 
-## 4. Interview angle
+## 5. Interview angle
 - **Common questions** and a strong answer outline for each.
 - **Mistakes that cost points.**
 - **Follow-up questions** an interviewer will push with.
 
 ---
 
-## 5. Build piece (Snip)
+## 6. Build piece (Snip)
 - **What this stage adds** and why.
 - **How to run it.**
 - **What to observe:** experiments that show the concept working, and breaking.
 
 ---
 
-## 6. Sources
+## 7. Sources
 Numbered list of every source used.

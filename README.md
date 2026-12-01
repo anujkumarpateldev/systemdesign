@@ -35,11 +35,12 @@ The order is deliberate. Scalability, availability and performance are the "-ili
 Each topic lives in `topics/NN-name/README.md` and follows the same template ([TEMPLATE.md](TEMPLATE.md)):
 
 1. **Concept in depth**: the core idea, the mental models, the key numbers, and the trade-offs.
-2. **Real products**: which companies use it, how, and why.
-3. **Production incidents**: what broke, the root cause, how it was fixed, and the lesson. Each incident is sourced.
-4. **Interview angle**: common questions, a strong answer structure, and the mistakes that cost points.
-5. **Build piece**: the feature this topic adds to Snip, with how to run it and what to observe.
-6. **Sources**: every claim about a real company links to the primary source.
+2. **Factors to consider**: how to diagnose a problem before designing, at every level (application and workload, traffic, data, infrastructure and network, operations and cost, team and business), with the strategies that fit each factor. This is the section to use for answering in real time in an interview.
+3. **Real products**: which companies use it, how, and why.
+4. **Production incidents**: what broke, the root cause, how it was fixed, and the lesson. Each incident is sourced.
+5. **Interview angle**: common questions, a strong answer structure, and the mistakes that cost points.
+6. **Build piece**: the feature this topic adds to Snip, with how to run it and what to observe.
+7. **Sources**: every claim about a real company links to the primary source.
 
 Diagrams are written in [Mermaid](https://mermaid.js.org/), so they render directly on GitHub and stay editable as text.
 

@@ -44,7 +44,7 @@ served by:
   e6ec0ffcefb8            506  8%
 ```
 
-Numbers depend on your hardware; the experiments in [Topic 02 §5](../topics/02-scalability/README.md#5-build-piece-snip-stage-02) are about the *shape* of the results.
+Numbers depend on your hardware; the experiments in [Topic 02 §6](../topics/02-scalability/README.md#6-build-piece-snip-stage-02) are about the *shape* of the results.
 
 ## Run without Docker
 
