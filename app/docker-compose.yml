@@ -14,6 +14,7 @@ services:
     build: .
     environment:
       DATABASE_URL: postgresql+psycopg://snip:snip@db:5432/snip
+      STALE_CACHE_SIZE: ${STALE_CACHE_SIZE:-10000}  # 0 = no degraded mode (Topic 03 experiment)
     depends_on:
       db:
         condition: service_healthy
