@@ -1,0 +1,29 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: snip
+      POSTGRES_PASSWORD: snip
+      POSTGRES_DB: snip
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U snip"]
+      interval: 2s
+      retries: 15
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://snip:snip@db:5432/snip
+    depends_on:
+      db:
+        condition: service_healthy
+    # No published port: clients only reach the API through the load balancer.
+
+  lb:
+    image: nginx:1.27.5  # 1.27.3+ supports "resolve" in open-source nginx
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
