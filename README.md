@@ -16,7 +16,7 @@ Every topic is grounded in **real products and real production incidents**. Inci
 | 01 | [Fundamentals](topics/01-fundamentals/) | Planned | Back-of-envelope estimates, API contract, data model |
 | 02 | [Scalability](topics/02-scalability/) | **Done** | Stateless API, load balancer, N replicas, load test |
 | 03 | [Availability](topics/03-availability/) | **Done** | Timeouts, circuit breaker, jittered retries, degraded mode, availability probe |
-| 04 | [Performance](topics/04-performance/) | Planned | Latency budgets, p50/p99 measurement, connection pooling |
+| 04 | [Performance](topics/04-performance/) | **Done** | Study topic, no new code: latency budget, round-trip audit, diagnosis exercises |
 | 05 | [Consistency & CAP](topics/05-consistency-and-cap/) | Planned | Read replicas and read-your-writes |
 | 06 | [Caching](topics/06-caching/) | Planned | Redis cache-aside for redirects, stampede protection |
 | 07 | [Databases & Sharding](topics/07-databases-and-sharding/) | Planned | Snowflake-style IDs, sharding by short code |
