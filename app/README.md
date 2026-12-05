@@ -8,6 +8,7 @@ A URL shortener that grows one system design topic at a time. See the [roadmap](
 |---|---|---|
 | 02 | [Scalability](../topics/02-scalability/) | Stateless API, nginx load balancer, N replicas, `loadtest.py` |
 | 03 | [Availability](../topics/03-availability/) | Timeouts, circuit breaker, jittered retries for reads, stale-on-error degraded mode, `/livez` and `/readyz`, safe nginx retries, `probe.py` |
+| 11 | [Concurrency & Coordination](../topics/11-concurrency-and-coordination/) | `Idempotency-Key` on `POST /links`, custom aliases claimed by a unique constraint, `race.py` concurrency experiments |
 
 Files:
 - `snip/main.py`: the API.
@@ -15,7 +16,8 @@ Files:
 - `nginx.conf`: load balancer; retries only idempotent requests, never on 503.
 - `loadtest.py`: throughput and latency percentiles (stage 02).
 - `probe.py`: request-based availability SLI, second by second (stage 03).
-- `tests/`: unit tests for the resilience code.
+- `race.py`: lost updates, check-then-act, fencing tokens and idempotent creates, run against real Postgres (stage 11).
+- `tests/`: unit tests for the resilience code, and for idempotent creates and aliases.
 
 ## Run
 
@@ -29,9 +31,19 @@ python3 loadtest.py --requests 5000 --concurrency 50
 python3 probe.py --duration 60         # then break things (see below)
 ```
 
+Stage 11 (concurrency):
+```bash
+curl -X POST localhost:8080/links -H 'content-type: application/json' \
+     -H "Idempotency-Key: $(uuidgen)" -d '{"url":"https://example.com","alias":"launch"}'
+python3 race.py lost-update            # needs psycopg; Postgres is published on localhost:5432
+python3 race.py check-act
+python3 race.py fencing
+python3 race.py idempotency
+```
+
 Unit tests:
 ```bash
-pip install -r requirements.txt pytest
+pip install -r requirements.txt pytest httpx
 python -m pytest -q tests
 ```
 

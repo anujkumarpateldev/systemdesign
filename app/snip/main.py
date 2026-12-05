@@ -10,9 +10,16 @@ Stage 03 (Availability): survive a failing database instead of hanging on it.
   - retries with jittered backoff, for idempotent reads only
   - graceful degradation: recently served redirects keep working from a stale cache
   - separate liveness (/livez) and readiness (/readyz) checks
+
+Stage 11 (Concurrency and Coordination): make creates safe under races and retries.
+  - Idempotency-Key header on POST /links: a retried or duplicated create returns the
+    original link instead of making a second one, even when the copies arrive at once
+  - optional custom alias, claimed with a unique constraint (never "check, then insert")
 """
+import hashlib
 import logging
 import os
+import re
 import secrets
 import socket
 import string
@@ -20,9 +27,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import Column, DateTime, MetaData, String, Table, create_engine, func, insert, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -107,6 +114,18 @@ links = Table(
     Column("created_at", DateTime(timezone=True), server_default=func.now()),
 )
 
+# Stage 11: one row per Idempotency-Key. The primary key is what serialises concurrent
+# requests that carry the same key: the second INSERT waits for the first transaction,
+# then fails, and the request replays the stored result instead of creating a new link.
+idempotency_keys = Table(
+    "idempotency_keys",
+    metadata,
+    Column("key", String(128), primary_key=True),
+    Column("request_hash", String(64), nullable=False),  # same key + different body = client bug
+    Column("code", String(16), nullable=False),
+    Column("created_at", DateTime(timezone=True), server_default=func.now()),  # for expiry (e.g. 24 h)
+)
+
 
 def ensure_schema() -> None:
     try:
@@ -142,6 +161,17 @@ def unavailable(detail: str) -> JSONResponse:
 
 class CreateLink(BaseModel):
     url: HttpUrl
+    # Optional custom alias. Two users asking for the same alias at the same moment is a
+    # classic check-then-act race; the primary key on links.code decides the winner.
+    alias: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{3,16}$")
+
+
+RESERVED_ALIASES = {"links", "livez", "healthz", "readyz", "docs", "redoc"}  # would be shadowed by routes
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_\-:.]{1,128}$")
+
+
+def request_fingerprint(body: CreateLink) -> str:
+    return hashlib.sha256(f"{body.url}\n{body.alias or ''}".encode()).hexdigest()
 
 
 def new_code() -> str:
@@ -174,26 +204,78 @@ def _ping() -> None:
         conn.execute(text("SELECT 1"))
 
 
+class AliasTaken(Exception):
+    pass
+
+
 @app.post("/links", status_code=201)
-def create_link(body: CreateLink):
-    # NOT retried automatically: if the INSERT committed but the reply was lost, a retry
-    # would create a second code. Making this safe needs an idempotency key (later topic).
+def create_link(body: CreateLink, idempotency_key: str | None = Header(default=None)):
+    # Without a key this is still NOT safe to retry: if the INSERT committed but the reply
+    # was lost, a retry creates a second code. With a key, retries return the first result.
+    if idempotency_key is not None and not IDEMPOTENCY_KEY_RE.match(idempotency_key):
+        raise HTTPException(status_code=400, detail="invalid Idempotency-Key")
+    if body.alias is not None and body.alias.lower() in RESERVED_ALIASES:
+        raise HTTPException(status_code=409, detail="alias is reserved")
+    fingerprint = request_fingerprint(body)
+
+    def find_key():
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(idempotency_keys.c.request_hash, idempotency_keys.c.code, links.c.url)
+                .join(links, links.c.code == idempotency_keys.c.code)
+                .where(idempotency_keys.c.key == idempotency_key)
+            ).first()
+        if row is not None and row.request_hash != fingerprint:
+            # Stripe's rule: a key is bound to the first request's parameters.
+            raise HTTPException(status_code=422, detail="Idempotency-Key was already used with a different request")
+        return row
+
     def insert_once(code: str) -> None:
+        # One transaction: the key and the link commit together or not at all, so a crash
+        # between them can never leave a key pointing at nothing (or a link with no key).
         with engine.begin() as conn:
+            if idempotency_key is not None:
+                conn.execute(insert(idempotency_keys).values(key=idempotency_key, request_hash=fingerprint, code=code))
             conn.execute(insert(links).values(code=code, url=str(body.url)))
 
-    for _ in range(5):  # collisions are astronomically rare, but handle them
-        code = new_code()
-        try:
-            db_breaker.call(lambda: run_db(lambda: insert_once(code)), failure_types=DB_UNAVAILABLE)
-        except IntegrityError:
-            continue
-        except CircuitOpenError:
-            return unavailable("database unavailable (circuit open)")
-        except DB_UNAVAILABLE:
-            return unavailable("database unavailable")
-        stale.put(code, str(body.url))
-        return {"code": code, "short_url": f"/{code}", "url": str(body.url)}
+    def replay(row):
+        return JSONResponse(
+            {"code": row.code, "short_url": f"/{row.code}", "url": row.url},
+            status_code=201,
+            headers={"Idempotent-Replayed": "true"},
+        )
+
+    def guarded(fn):
+        return db_breaker.call(lambda: run_db(fn), failure_types=DB_UNAVAILABLE)
+
+    try:
+        if idempotency_key is not None:
+            existing = guarded(find_key)  # fast path: a plain retry after a lost reply
+            if existing is not None:
+                return replay(existing)
+
+        for _ in range(5 if body.alias is None else 1):  # random-code collisions are rare, but handle them
+            code = body.alias or new_code()
+            try:
+                guarded(lambda: insert_once(code))
+            except IntegrityError:
+                # Either the code/alias is taken, or a concurrent request with the SAME key
+                # committed first (we waited on its row lock, then lost). Tell them apart.
+                if idempotency_key is not None:
+                    existing = guarded(find_key)
+                    if existing is not None:
+                        return replay(existing)
+                if body.alias is not None:
+                    raise AliasTaken() from None
+                continue
+            stale.put(code, str(body.url))
+            return {"code": code, "short_url": f"/{code}", "url": str(body.url)}
+    except AliasTaken:
+        raise HTTPException(status_code=409, detail="alias already taken") from None
+    except CircuitOpenError:
+        return unavailable("database unavailable (circuit open)")
+    except DB_UNAVAILABLE:
+        return unavailable("database unavailable")
     raise HTTPException(status_code=500, detail="could not allocate a code")
 
 
