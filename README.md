@@ -21,7 +21,7 @@ Every topic is grounded in **real products and real production incidents**. Inci
 | 06 | [Caching](topics/06-caching/) | Planned | Redis cache-aside for redirects, stampede protection |
 | 07 | [Databases & Sharding](topics/07-databases-and-sharding/) | Planned | Snowflake-style IDs, sharding by short code |
 | 08 | [Queues & Streaming](topics/08-queues-and-streaming/) | Planned | Click events through a queue, async analytics |
-| 09 | [Observability](topics/09-observability/) | Planned | Metrics, structured logs, tracing, SLOs |
+| 09 | [Observability](topics/09-observability/) | **Done** | Prometheus metrics (RED, saturation, breaker state), JSON logs with request/trace ids, OpenTelemetry tracing to Jaeger, SLO burn-rate alerts, `slo.py` |
 | 10 | [Security](topics/10-security/) | Planned | Rate limiting, abuse/malware link checks, auth |
 | 11 | [Concurrency & Coordination](topics/11-concurrency-and-coordination/) | **Done** | Idempotency keys on create, race-safe custom aliases, `race.py` experiments (lost updates, check-then-act, fencing tokens) |
 

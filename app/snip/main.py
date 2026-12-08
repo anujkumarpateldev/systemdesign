@@ -15,7 +15,14 @@ Stage 11 (Concurrency and Coordination): make creates safe under races and retri
   - Idempotency-Key header on POST /links: a retried or duplicated create returns the
     original link instead of making a second one, even when the copies arrive at once
   - optional custom alias, claimed with a unique constraint (never "check, then insert")
+
+Stage 09 (Observability): see what it is doing, and why (snip/observability.py).
+  - GET /metrics for Prometheus: RED per route template, in-flight requests, DB call
+    latency by outcome, breaker state per process, stale redirects served
+  - one JSON log line per request, carrying the request id and trace id
+  - OpenTelemetry traces to Jaeger, with the trace context carried into the DB thread pool
 """
+import contextvars
 import hashlib
 import logging
 import os
@@ -28,15 +35,18 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import Column, DateTime, MetaData, String, Table, create_engine, func, insert, select, text
-from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from opentelemetry.trace import Status, StatusCode
+
+from . import observability as obs
 from .resilience import CircuitBreaker, CircuitOpenError, StaleCache, retry
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+obs.setup_logging()
 log = logging.getLogger("snip")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./snip.db")
@@ -75,7 +85,10 @@ class DBCallTimeout(Exception):
 
 
 # Errors that mean "the database is unavailable", as opposed to "the database said no".
-DB_UNAVAILABLE = (DBAPIError, PoolTimeoutError, DBCallTimeout)
+# Stage 09 fix: this used to be DBAPIError, the parent of IntegrityError too, so three
+# taken aliases in a row opened the circuit breaker and turned the next creates into 503s.
+# The new per-request logs showed it: "circuit postgres: closed -> open" after 409s.
+DB_UNAVAILABLE = (OperationalError, InterfaceError, PoolTimeoutError, DBCallTimeout)
 
 # Bulkhead + client-side timeout. statement_timeout is enforced by the *server*, so it
 # can't help when the server itself is frozen (try `docker compose pause db`): the
@@ -84,7 +97,11 @@ DB_UNAVAILABLE = (DBAPIError, PoolTimeoutError, DBCallTimeout)
 db_executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="db")
 
 
-def run_db(fn):
+def run_db(fn, op: str = "query"):
+    """Run fn on the DB pool with a deadline. Stage 09: timed, traced, and with the
+    caller's context copied into the worker thread. Without copy_context() the SQL spans
+    would start NEW traces, and log lines from the DB thread would lose their request id:
+    thread pools are where context propagation silently breaks."""
     submitted = time.monotonic()
 
     def guarded():
@@ -93,12 +110,30 @@ def run_db(fn):
             raise DBCallTimeout("expired in queue")
         return fn()
 
-    future = db_executor.submit(guarded)
-    try:
-        return future.result(timeout=DB_CALL_TIMEOUT_S)
-    except FutureTimeout:
-        future.cancel()
-        raise DBCallTimeout(f"no answer within {DB_CALL_TIMEOUT_S}s") from None
+    with obs.tracer.start_as_current_span(f"db {op}") as span:
+        ctx = contextvars.copy_context()  # now includes the span just started
+        future = db_executor.submit(ctx.run, guarded)
+        outcome = "ok"
+        try:
+            return future.result(timeout=DB_CALL_TIMEOUT_S)
+        except FutureTimeout:
+            future.cancel()
+            outcome = "timeout"
+            span.set_status(Status(StatusCode.ERROR, "client-side deadline"))
+            raise DBCallTimeout(f"no answer within {DB_CALL_TIMEOUT_S}s") from None
+        except IntegrityError:
+            outcome = "conflict"  # the DB answered "no": a healthy dependency
+            raise
+        except DB_UNAVAILABLE as exc:
+            outcome = "timeout" if isinstance(exc, DBCallTimeout) else "unavailable"
+            span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+            raise
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            span.set_attribute("snip.db.outcome", outcome)
+            obs.DB_CALLS.labels(op, outcome).observe(time.monotonic() - submitted)
 
 # Each uvicorn worker process has its own breaker, so with 3 replicas x 2 workers there
 # are 6 breakers that must each see failures before they open. Keep the threshold low.
@@ -135,6 +170,7 @@ def ensure_schema() -> None:
 
 
 app = FastAPI(title="Snip")
+TRACING = obs.setup_tracing(app, engine)
 
 
 @app.on_event("startup")
@@ -151,7 +187,12 @@ def startup() -> None:
 async def served_by(request, call_next):
     response = await call_next(request)
     response.headers["X-Served-By"] = HOSTNAME  # lets you *see* the load balancer
+    obs.BREAKER_OPEN.labels("postgres").set(obs.BREAKER_VALUE[db_breaker.state])
     return response
+
+
+# Registered last, so it runs first (outermost): it times everything, including the above.
+app.middleware("http")(obs.observe_request)
 
 
 def unavailable(detail: str) -> JSONResponse:
@@ -166,7 +207,7 @@ class CreateLink(BaseModel):
     alias: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{3,16}$")
 
 
-RESERVED_ALIASES = {"links", "livez", "healthz", "readyz", "docs", "redoc"}  # would be shadowed by routes
+RESERVED_ALIASES = {"links", "livez", "healthz", "readyz", "metrics", "docs", "redoc"}  # would be shadowed by routes
 IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_\-:.]{1,128}$")
 
 
@@ -191,12 +232,19 @@ def livez():
 def readyz():
     """Readiness: can this replica do useful work right now? Reports the DB and breaker."""
     try:
-        db_breaker.call(lambda: run_db(_ping), failure_types=DB_UNAVAILABLE)
+        db_breaker.call(lambda: run_db(_ping, op="ping"), failure_types=DB_UNAVAILABLE)
         db = "ok"
     except (CircuitOpenError, *DB_UNAVAILABLE):
         db = "unavailable"
     body = {"host": HOSTNAME, "db": db, "breaker": db_breaker.state, "degraded_mode": STALE_CACHE_SIZE > 0}
     return JSONResponse(body, status_code=200 if db == "ok" else 503)
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    """Prometheus scrapes this on every replica (see prometheus.yml)."""
+    body, content_type = obs.metrics_payload()
+    return Response(body, media_type=content_type)
 
 
 def _ping() -> None:
@@ -245,24 +293,24 @@ def create_link(body: CreateLink, idempotency_key: str | None = Header(default=N
             headers={"Idempotent-Replayed": "true"},
         )
 
-    def guarded(fn):
-        return db_breaker.call(lambda: run_db(fn), failure_types=DB_UNAVAILABLE)
+    def guarded(fn, op):
+        return db_breaker.call(lambda: run_db(fn, op=op), failure_types=DB_UNAVAILABLE)
 
     try:
         if idempotency_key is not None:
-            existing = guarded(find_key)  # fast path: a plain retry after a lost reply
+            existing = guarded(find_key, "find_key")  # fast path: a plain retry after a lost reply
             if existing is not None:
                 return replay(existing)
 
         for _ in range(5 if body.alias is None else 1):  # random-code collisions are rare, but handle them
             code = body.alias or new_code()
             try:
-                guarded(lambda: insert_once(code))
+                guarded(lambda: insert_once(code), "insert_link")
             except IntegrityError:
                 # Either the code/alias is taken, or a concurrent request with the SAME key
                 # committed first (we waited on its row lock, then lost). Tell them apart.
                 if idempotency_key is not None:
-                    existing = guarded(find_key)
+                    existing = guarded(find_key, "find_key")
                     if existing is not None:
                         return replay(existing)
                 if body.alias is not None:
@@ -290,15 +338,17 @@ def redirect(code: str):
         # (connection reset, DB restarting). We do NOT retry timeouts: if the DB is slow,
         # retrying doubles the user's wait and the DB's load (retry amplification).
         row = retry(
-            lambda: db_breaker.call(lambda: run_db(lookup), failure_types=DB_UNAVAILABLE),
-            retry_on=(DBAPIError,),
+            lambda: db_breaker.call(lambda: run_db(lookup, op="lookup_link"), failure_types=DB_UNAVAILABLE),
+            retry_on=(OperationalError, InterfaceError),
             attempts=2,
             base=0.05,
             cap=0.2,
         )
     except (CircuitOpenError, *DB_UNAVAILABLE) as exc:
         url = stale.get(code)
+        obs.annotate(db_error=type(exc).__name__, degraded=url is not None)
         if url is not None:  # graceful degradation: last known answer beats an error
+            obs.STALE_SERVED.inc()
             return RedirectResponse(url, status_code=302, headers={"X-Snip-Degraded": "stale"})
         reason = "circuit open" if isinstance(exc, CircuitOpenError) else type(exc).__name__
         return unavailable(f"database unavailable ({reason})")

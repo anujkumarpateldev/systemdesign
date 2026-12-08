@@ -2,3 +2,9 @@ fastapi==0.115.6
 uvicorn[standard]==0.32.1
 SQLAlchemy==2.0.36
 psycopg[binary]==3.2.3
+# Stage 09: observability
+prometheus-client==0.26.0
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-sqlalchemy==0.67b1
