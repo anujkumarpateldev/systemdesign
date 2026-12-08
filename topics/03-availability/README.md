@@ -9,13 +9,14 @@ Scalability (Topic 02) asked "what happens with 10x more load?" Availability ask
 - Explain error budgets and burn-rate alerts (Google SRE).
 - Explain faults vs failures, failover and its dangers (split brain, lost writes, fencing) from *Designing Data-Intensive Applications*.
 - Apply the stability patterns from *Release It!*: timeouts, retries with backoff and jitter, circuit breakers, bulkheads, load shedding, graceful degradation, and AWS-style static stability and shuffle sharding.
-- Tell the stories of real outages at AWS (2017 and 2025), GitHub, Meta and Cloudflare: what broke, why, and what changed.
+- Handle errors deliberately: classify them (whose fault, transient or permanent, outcome known or not), decide what retries, breakers and SLOs should count, propagate deadlines, choose fallbacks and fail-open vs fail-closed, and park poison messages in dead letter queues.
+- Tell the stories of real outages at AWS (2017 and 2025), GitHub, Meta, Cloudflare (2019 and 2025) and Google Cloud: what broke, why, and what changed.
 - Run Snip with health checks, timeouts, a circuit breaker and a degraded mode, then kill its database and watch what users see.
 
 ---
 
 ## Table of contents
-1. [Concept in depth](#1-concept-in-depth)
+1. [Concept in depth](#1-concept-in-depth) (error handling is [§1.10](#110-error-handling-classify-contain-propagate-communicate))
 2. [Factors to consider](#2-factors-to-consider)
 3. [Real products](#3-real-products)
 4. [Production incidents](#4-production-incidents)
@@ -33,6 +34,7 @@ Scalability (Topic 02) asked "what happens with 10x more load?" Availability ask
 | **Michael Nygard, *Release It!* (2nd ed., Pragmatic Bookshelf 2018)** | Stability antipatterns (integration points, chain reactions, cascading failures) and patterns (timeouts, circuit breaker, bulkheads, shed load, fail fast, steady state) |
 | **Amazon Builders' Library** (Brooker, Furr, MacCarthaigh) | Timeouts/retries/jitter, static stability, shuffle sharding, control vs data plane |
 | **Mor Harchol-Balter, *Performance Modeling and Design of Computer Systems* (Cambridge 2013)** | Queueing theory behind "never run at 100% utilisation" |
+| **gRPC status code guide, Google AIP-193, RFC 9457** | A shared vocabulary for errors: which are retryable, how to structure them, how to show them to API clients |
 
 ---
 
@@ -344,7 +346,217 @@ Deliberately inject failures in production-like environments to verify that the 
 3. Inject X, with a small blast radius and a kill switch.
 4. Compare. Any difference is a weakness to fix before it finds you.
 
-### 1.10 Trade-offs summary
+### 1.10 Error handling: classify, contain, propagate, communicate
+
+§1.5 gave us the tools: timeouts, retries, breakers, bulkheads, shedding, degradation. Each of them has to answer one question on every failure: **what kind of error is this, and what should I do about it?** Get that question wrong and the tools work against you. A retry turns a bad request into three bad requests; a breaker opens because users typed an alias that already exists; a fallback hammers the database it was meant to protect. Most resilience bugs are not missing patterns. They are **classification bugs**.
+
+This section is about that decision logic, from the moment an error happens to the moment someone (a caller, a queue, a person) sees it.
+
+```mermaid
+flowchart LR
+    E[Error happens] --> C["1. Classify<br/>whose fault? transient?<br/>outcome known?"]
+    C --> R["2. React<br/>retry / fail fast /<br/>fallback / shed / park"]
+    R --> P["3. Propagate<br/>translate, add context,<br/>keep the deadline"]
+    P --> U["4. Communicate<br/>status code, machine code,<br/>message, Retry-After"]
+    C -.-> O["Observe<br/>count by class, not just 'errors'"]
+    R -.-> O
+```
+
+#### Error taxonomy: three questions
+
+Every error can be placed by asking three questions:
+
+1. **Whose fault is it?** The caller's (bad input, no permission), ours (a bug), a dependency's (database down, timeout), or nobody's (a business rule said no: alias taken, insufficient funds).
+2. **Will trying again change the answer?** *Transient* errors (connection reset, leader election in progress, overload) usually clear on their own. *Permanent* errors (validation, not found, a null pointer on this input) give the same answer every time.
+3. **Do we know what happened?** For a read, a failure means nothing happened. For a write that **timed out**, the outcome is **unknown**: the request may never have arrived, may have been applied with the reply lost, or may still be running. This third case is the one that causes double charges.
+
+Those answers decide what each mechanism should do:
+
+| Class | Examples | HTTP / gRPC | Retry? | Count toward the breaker? | Count against our SLO? |
+|---|---|---|---|---|---|
+| **Caller error** | Malformed body, unknown field, bad `Idempotency-Key` | 400 / `INVALID_ARGUMENT` | No: same input, same answer | **No**: the dependency is fine | No (but alert on a *sudden rise*, which usually means we broke a client) |
+| **Auth** | Missing or expired token, no permission | 401, 403 / `UNAUTHENTICATED`, `PERMISSION_DENIED` | Only after refreshing the credential | No | No |
+| **Not found** | Unknown short code | 404 / `NOT_FOUND` | No | No | No |
+| **Business rule** | Alias already taken, insufficient funds, version conflict | 409, 422 / `ALREADY_EXISTS`, `FAILED_PRECONDITION`, `ABORTED` | No for `FAILED_PRECONDITION`; `ABORTED` means "redo the whole read-modify-write", not "resend" | **No**: the dependency answered | No |
+| **Throttled** | Caller over its quota | 429 / `RESOURCE_EXHAUSTED` | Yes, after `Retry-After` | No | Usually no (it's the caller's quota), unless we throttle below what we promised |
+| **Dependency unavailable** | Connection refused, pool exhausted, downstream 503 | 503 / `UNAVAILABLE` | Yes, with backoff and jitter, within a budget, at one layer | **Yes** | Yes |
+| **Timeout** | No answer within the deadline | 504 / `DEADLINE_EXCEEDED` | Reads: yes. **Writes: only with an idempotency key** | **Yes** | Yes |
+| **Overloaded (shed)** | We or a dependency rejected work to protect itself | 503 + `Retry-After` / `UNAVAILABLE` or `RESOURCE_EXHAUSTED` | Yes, but **not at every layer** (see load shedding below) | Yes, but expect it to clear | Yes |
+| **Bug** | Null pointer, panic, assertion, unhandled exception | 500 / `INTERNAL`, `UNKNOWN` | No: deterministic bugs fail again | No (it's ours, not the dependency's) | Yes |
+| **Poison input** | A message, request or config file that crashes whoever processes it | Crash, 500, or a stuck consumer | **No**: retrying spreads the crash | No | Yes |
+
+The rule of thumb for HTTP is **4xx means the caller must change something, 5xx means we (or our dependencies) must**. For gRPC, the official guidance has a neat litmus test for three codes that are easy to confuse: use `UNAVAILABLE` if the client can retry just the failing call, `ABORTED` if it should retry at a higher level (restart a read-modify-write), and `FAILED_PRECONDITION` if it should not retry until the system state has been explicitly fixed [21].
+
+#### Each mechanism counts something different
+
+The table hides an important point: **a retry, a circuit breaker and an SLO each ask a different question, so they must count different errors.**
+
+| Mechanism | Its question | Counts | Must not count |
+|---|---|---|---|
+| Retry | "Would trying again probably give a different, safe answer?" | Transient errors on idempotent (or keyed) operations | Caller errors, business rules, bugs, non-idempotent writes with unknown outcome |
+| Circuit breaker | "Is this dependency sick?" | Timeouts, connection failures, `UNAVAILABLE`/503 **from the dependency** | Any answer the dependency gave on purpose: not found, conflict, validation, permission |
+| SLO / error budget | "Did the user get what they should have?" | Server-side failures, and too-slow successes | Caller errors (but watch their rate) |
+| Alerting | "Does a human need to act?" | Burn rate on the SLO (Topic 09) | Individual expected errors (a 404 is not an incident) |
+
+**Worked example: the Snip bug.** In Topic 09's lab, the first run of the new structured logs showed `circuit postgres: closed -> open` right after a few `409 alias already taken` responses. The breaker's list of "dependency failure" exceptions was SQLAlchemy's `DBAPIError`. That looks right, but `DBAPIError` is also the parent class of `IntegrityError`, the exception for a unique-constraint violation. So **three users picking taken aliases in a row opened the breaker**, and the next link creations on that process got `503` even though Postgres was perfectly healthy. A business-rule answer was being counted as a sick dependency.
+
+The fix has three parts, and each generalises:
+
+1. **Classify with an allow-list of "the dependency didn't answer" errors**, not a base class. Snip now counts only `OperationalError`, `InterfaceError`, a pool timeout and its own client-side `DBCallTimeout`. Library exception hierarchies routinely put "the server said no" and "the server didn't answer" under the same parent.
+2. **Treat everything else as a success for the breaker**, because the dependency answered. In Snip's `CircuitBreaker.call`, any exception outside `failure_types` calls `record_success()` before it is re-raised.
+3. **Record the outcome as a label** (`ok`, `timeout`, `unavailable`, `conflict`) on every dependency call. That is what made the bug visible: a breaker transition next to the requests that caused it. Without the label, "DB errors went up" looked like a database problem.
+
+The opposite bug is just as common: **counting too little**. An HTTP client that treats any response as success will never open a breaker on a dependency that returns `200 OK` with `{"error": "..."}` in the body, or one that answers with a fast `500` every time.
+
+#### Unknown outcomes: timeouts on writes and idempotency keys
+
+A timed-out write is the hardest case in the taxonomy, because "retry" and "don't retry" are both wrong without more information. Retrying may do the work twice; not retrying may lose it. The only clean way out is to make the retry **safe**: the client attaches an **idempotency key**, and the server remembers the result for each key.
+
+The details that matter in practice (Topic 11 §1.10 covers the theory, "exactly once" and consumer-side deduplication):
+
+- **Generate the key once per logical operation, before the first attempt**, and reuse it on every retry. A key generated per attempt is a very common bug: it makes every retry look like a new request.
+- **Bind the key to the request.** If the same key arrives with a different body, it is a client bug: reject it rather than return the old result. Snip returns `422` for this, following Stripe's rule [23].
+- **Store the key and the effect in one transaction**, so a crash can't leave a key with no effect or an effect with no key.
+- **Replay the original response**, including errors that were final. Snip replays with an `Idempotent-Replayed: true` header so the client and the logs can tell.
+- **Keep keys long enough to cover every retry**, including retries from queues and humans; Stripe keeps them for at least 24 hours [23].
+- Concurrent requests with the same key: one wins; the other waits or gets a "request in progress" error (`409`), never a second execution.
+
+AWS describes the same design for its own APIs, using the client token on EC2's `RunInstances` as the example, and adds a subtle requirement: a retry with the same token should get a *semantically equivalent* response (here is your instance), not an "already exists" error, so that callers don't need special cases for their own retries [20].
+
+#### Deadlines, not just timeouts
+
+§1.5 says "propagate the remaining deadline downstream". Here is why that matters. With a fixed **timeout per hop**, each service waits its own full timeout regardless of how long the caller has left. With a **deadline per request**, the whole call tree shares one budget.
+
+```
+User → API (deadline: 1,000 ms from now)
+  API spends 80 ms, calls Profile with "950 ms left" minus a safety margin → 900 ms
+    Profile spends 30 ms, calls DB with 850 ms
+  ...
+User gives up at 1,000 ms. Every hop also stops: no zombie work.
+```
+
+Without propagation, a database keeps executing queries for users who left long ago. Under load, that is a large share of the work, and it is the worst share: it consumes capacity at exactly the moment capacity is short (the SRE book's cascading-failures chapter calls this out explicitly [12]).
+
+Rules:
+- **Pass the remaining duration, not an absolute time**, unless clocks are tightly synchronised; clock skew between hosts silently shortens or extends deadlines. gRPC does this for you: a client deadline travels as a `grpc-timeout` header and becomes the server's context deadline [22]. Over plain HTTP you have to carry it yourself, in a header.
+- **Check the deadline before expensive work and when taking work off a queue.** Snip's `run_db` does this: a database call that waited in the bulkhead queue past its deadline is dropped with "expired in queue", because its caller is already gone.
+- **Retries must fit in what is left.** If the remaining budget is shorter than a typical attempt, fail now instead of starting an attempt that cannot finish.
+- **Cancel downstream work** when the caller cancels or the deadline passes, where the stack supports it.
+
+#### Fallbacks and degradation: choose deliberately
+
+When a dependency fails, the options are roughly a ladder, from best to worst user experience:
+
+| Fallback | Example | Watch out for |
+|---|---|---|
+| **Stale data** | Serve the last known redirect (Snip's stale cache), last price, cached recommendations | Staleness limits; never for money or permissions |
+| **Default or static answer** | Generic recommendations, a default config shipped with the binary | Defaults that are wrong but look right |
+| **Reduced feature** | Hide reviews, disable search suggestions, read-only mode | Users must be able to tell; keep the core journey |
+| **Accept now, do later** | Take the order, charge the card asynchronously | Needs a durable queue and a way to tell the user if it later fails |
+| **Fail fast with a clear error** | `503` with `Retry-After` | Better than hanging; this is the honest fallback |
+
+Two cautions from Amazon's Builders' Library [19]:
+
+- **Fallback code is rarely exercised, so it is often broken when it is finally needed, and it can make an outage worse.** Their example is an early Amazon.com outage (around 2001): when a cache of shipping-speed data failed, web servers fell back to querying the database directly, every web server process blocked on the database, and the entire website went down.
+- Amazon prefers alternatives that run all the time: make the primary path more reliable; let the *caller* handle the failure (SDK retries); **push data proactively** so it is already there when the source fails (IAM credentials pushed to instances and valid for hours, which is static stability from §1.3); or run both paths continuously so "fallback" becomes failover. "If fallback is essential in a system, we exercise it as often as possible in production."
+
+Snip's stale cache passes this test better than most fallbacks: it is *written* on every successful redirect, so the data is always being exercised, and the experiments in §6 deliberately drive the read path. Two more rules:
+
+- **Mark degraded answers** (Snip sends `X-Snip-Degraded: stale`) so dashboards can count them and an SLO can decide whether they count as good. Silent degradation looks like health.
+- **A fallback must not depend on the thing that failed.** A "fallback" that reads from the same overloaded database, or a status page hosted on the failing platform (S3 2017, §4.4), is not a fallback.
+
+**Fail open or fail closed?** Some checks sit in the request path: authentication, rate limiting, quota, fraud, feature flags. When the checker itself fails, you must choose:
+
+| Check | Fail open (allow) | Fail closed (deny) | Usual choice |
+|---|---|---|---|
+| Authentication / authorisation | Anyone gets in | Everyone locked out | **Closed**: a security hole is worse than an outage |
+| Payment fraud check | Some fraud gets through | No one can pay | Depends on the money at risk; often open below a limit |
+| Rate limiter / quota | Brief over-use | Total outage | **Open**: the limiter protects capacity, it shouldn't remove it |
+| Feature-flag service | Use the last known or default flags | Features vanish | **Open** with cached flags |
+| Config or rule file is invalid | Keep running with the last good one | Crash or reject traffic | **Keep last good**, and alert |
+
+Google Cloud's June 2025 outage (§4.6) was a quota check that failed closed by crashing; the first remediation listed was to make such checks fail open. Decide per check, write the decision down, and test it.
+
+#### Load shedding is an error-handling decision too
+
+Shedding (§1.5) only works if the error it produces is handled well upstream:
+
+- **Shed early and cheaply**, before parsing large bodies or calling dependencies. A rejection that costs as much as serving does not shed load.
+- **Shed by priority.** Google's SRE book tags requests with criticality (`CRITICAL_PLUS`, `CRITICAL`, `SHEDDABLE_PLUS`, `SHEDDABLE`) and sheds the lowest first [24]. Netflix's API gateway does the same, putting requests a user is waiting on, such as starting playback, ahead of pre-fetch requests [25].
+- **Tell callers which kind of "no" it is.** `429` means *you* are over your limit; `503` means *we* are overloaded. Both should carry `Retry-After`.
+- **Stop retry amplification across layers.** Google's backends return an "overloaded; don't retry" error when other tasks are overloaded too, and only the layer immediately above the rejecting one retries [24]. They also cap retries at 3 attempts per request and at a 10% retry ratio per client.
+- **Clients can throttle themselves.** In Google's adaptive throttling, each client tracks `requests` and `accepts` over the last two minutes and starts rejecting locally once requests exceed K × accepts (K is typically 2), so an overloaded backend stops receiving traffic it would only reject [24].
+
+#### Poison messages and dead letter queues
+
+In synchronous code, a failed request returns an error and is gone. In asynchronous code (Topic 08), a failed message **comes back**. A message that can never succeed (malformed, references a deleted record, triggers a bug) will be redelivered forever, burning capacity, and on an ordered stream such as a Kafka partition it **blocks every message behind it**. That is a *poison message*.
+
+The taxonomy still applies, with one more destination:
+
+```mermaid
+flowchart LR
+    Q[Main topic / queue] --> W[Consumer]
+    W -->|ok| D[Done]
+    W -->|transient error| R1["Retry queue<br/>delay 1 min"]
+    R1 --> W2[Consumer] -->|still failing| R2["Retry queue<br/>delay 10 min"]
+    R2 --> W3[Consumer]
+    W3 -->|still failing after N attempts| DLQ[(Dead letter queue)]
+    W -->|permanent error| DLQ
+    DLQ --> H["Alert + owner +<br/>inspect, fix, redrive"]
+    H -.redrive.-> Q
+```
+
+- **Transient errors** go to retry queues with increasing delays, so the main stream keeps flowing. This is Uber's design on Kafka: separate retry topics with growing delays, then a dead letter topic [26].
+- **Permanent errors** go straight to the **dead letter queue (DLQ)**: retrying a malformed message five times only delays the inevitable.
+- **Unknown errors** get a bounded number of attempts and then the DLQ. SQS does this with a redrive policy: after `maxReceiveCount` receives, the message moves to the DLQ [27].
+
+A DLQ is only useful if it is operated:
+- It has an **owner and an alert** on depth and on the age of the oldest message. An unwatched DLQ is a place where data goes to die quietly.
+- Each parked message keeps the **original payload plus error metadata**: error class and message, attempt count, first and last failure time, consumer version, trace id.
+- There is a **redrive** tool to replay messages once the bug is fixed, which means **consumers must be idempotent**: redrive is a deliberate duplicate delivery.
+- Retention is **longer than the source queue's**. On SQS standard queues, a message's expiry is based on its *original* enqueue time, so a DLQ with the same retention as its source can delete messages almost as soon as they arrive [27].
+- **Ordering:** parking one message lets later messages for the same key overtake it. If order matters per key (account balance events), park the whole key, or stop that key's processing, instead of skipping one message.
+
+**Poison in synchronous systems** looks different but is the same idea: a "query of death" or a bad config file that crashes every server that reads it. Retrying it, or load balancers moving it to the next healthy server, spreads the crash. Both incidents in §4.6 and §4.7 are poison *configuration*: generated data that the code trusted. The defences are to **validate internal and generated input as strictly as user input**, roll it out in stages like code, detect crash loops, and keep the last good version.
+
+#### Propagation: translate at every boundary
+
+An error crossing a service boundary needs to be **translated**, not forwarded:
+
+- **Translate to the caller's vocabulary.** If the Orders service gets `404` from the Profile service, the user didn't ask for a missing profile; passing the `404` up tells them their *order* doesn't exist. Map it to what it means for this caller (usually a `500` or a degraded response).
+- **Don't forward "retryable" through layers that already retried.** If service B got `UNAVAILABLE` from C and already retried within its budget, returning `UNAVAILABLE` to A invites A to retry too: the r^d amplification from §1.3. Return something A won't retry, or a clear overload signal.
+- **Wrap, don't replace.** Add context ("creating link: inserting row: unique violation on links.code") and keep the original as the cause (`raise ... from exc` in Python, `%w` in Go, the cause chain in Java). Keep the error's *identity* checkable after wrapping (`errors.Is`, `isinstance`), because classification depends on it: the Snip bug was a classification-by-class-hierarchy bug.
+- **Carry structure, not just text.** A good error has a stable machine-readable reason, a human message, a retry hint and a correlation id. Google's API design guide (AIP-193) puts a stable `reason` and `domain` in an `ErrorInfo` detail, so clients branch on the reason, never on message text [28].
+- **Never leak internals across a trust boundary.** Stack traces, SQL and hostnames go to logs, linked by the trace id; the external caller gets the id. This is a security concern (Topic 10), not only a tidiness one.
+- **Fan-out:** when one of several parallel calls fails, decide up front whether the result is **partial** (return what you have, flag what's missing) or **all-or-nothing**. Search results can be partial; a bank statement cannot.
+
+#### User-facing errors
+
+The last hop is a person, or a developer writing a client:
+
+- **Use a standard shape.** RFC 9457 (*Problem Details for HTTP APIs*, which replaced RFC 7807) defines `application/problem+json` with `type`, `title`, `status`, `detail` and `instance`, plus extension fields for things like per-field validation errors [29].
+- **Say what happened and what to do next.** Separate "you can fix this" (which field is wrong and why) from "we're working on it" (a reference id and, when known, when to try again).
+- **Status codes must tell the truth.** A `200` carrying an error body defeats load balancers, client retry logic, breakers and SLOs, all of which read the status code. A `500` for a validation error burns the error budget and may trip breakers in every caller.
+- **Send `Retry-After` on `429` and `503`**, and make your own clients honour it.
+- **In UIs:** keep what the user typed when a submit fails; disable double-submit or, better, send an idempotency key from the form; on "outcome unknown", say so honestly and check before offering to retry ("We're checking whether your payment went through").
+
+#### Snip's error map
+
+Snip already makes most of these decisions; reading its code with this section in mind is a good exercise (see [`app/snip/main.py`](../../app/snip/main.py) and [`app/snip/resilience.py`](../../app/snip/resilience.py)):
+
+| Situation | Class | Snip's answer |
+|---|---|---|
+| Bad `Idempotency-Key` format | Caller error | `400`, no DB call |
+| Reserved or taken alias | Business rule | `409`; the breaker records a *success* |
+| Same key, different body | Caller error (client bug) | `422` |
+| Same key, same body, retried | Unknown outcome made safe | Replays the first `201` with `Idempotent-Replayed: true` |
+| Unknown short code | Not found | `404` |
+| DB down, timed out or frozen | Dependency | Breaker counts it; redirects fall back to the stale cache with `X-Snip-Degraded: stale`; creates get a fast `503` with `Retry-After` |
+| DB call waited too long in the bulkhead queue | Deadline passed | Dropped before running ("expired in queue") |
+| Random code collides | Transient business conflict | Retry locally with a new code, up to 5 times, then `500` |
+| Every DB call | All of the above | Outcome label `ok` / `timeout` / `unavailable` / `conflict` on the latency metric (Topic 09) |
+
+### 1.11 Trade-offs summary
 
 | Technique | Gains | Costs | Use when |
 |---|---|---|---|
@@ -357,6 +569,14 @@ Deliberately inject failures in production-like environments to verify that the 
 | Static stability | Survives control-plane failures | Idle capacity | Critical services |
 | Cells / shuffle sharding | Small blast radius | Routing layer, ops complexity | Multi-tenant at scale |
 | Staged rollouts | Catch bad changes early | Slower deploys | Every change, *including config* |
+| Allow-list error classification (§1.10) | Breakers and retries react only to real dependency trouble | Must be maintained as libraries change; needs tests | Every breaker and retry policy |
+| Idempotency keys | Writes with unknown outcomes become safe to retry | Key storage, one extra lookup, key lifecycle | Any non-idempotent write that may be retried (payments, orders, creates) |
+| Deadline propagation | No zombie work; retries fit the caller's budget | Plumbing through every hop and thread pool | Multi-hop request paths |
+| Fallback | Partial service during a dependency failure | Rarely exercised code that may itself fail or overload something | Only when it can be exercised continuously, or data can be pushed ahead of time |
+| Fail open | Availability when a protective check fails | Brief loss of the protection (quota, rate limit) | Checks that protect capacity, not security |
+| Fail closed | No security or money hole | The checker's outage becomes your outage | Authentication, authorisation, high-value payments |
+| Retry queues + DLQ | Main stream keeps flowing; nothing is lost silently | Reordering, an operational queue to own, idempotent consumers | Every asynchronous consumer |
+| Structured errors (RFC 9457, AIP-193) | Clients can branch on reasons, not text; consistent UX | Design effort; a contract to version | Any public or cross-team API |
 
 ---
 
@@ -449,6 +669,12 @@ flowchart TB
 | Recovery takes hours though the cause was fixed in minutes | Cold caches, backlogs, control-plane congestion, untested restart | Rate-limit work by queue size, warm caches, practise cold start |
 | Failover happened but data is missing | Async replication + automatic promotion | Fencing, quorum election, reconcile; reconsider RPO |
 | You can't tell what's happening | Monitoring shares the failure domain | Host monitoring and status pages independently |
+| Circuit breaker opens while the dependency is healthy | Breaker counts business or caller errors (409, 404, validation) | Classify with an allow-list of "didn't answer" errors (§1.10) |
+| Duplicate orders, charges or records after timeouts | Writes retried without idempotency keys, or a new key per attempt | One key per logical operation, stored with the effect |
+| Dependency busy even after users give up | Timeouts per hop, no deadline propagation | Propagate the remaining deadline; drop expired work from queues |
+| One partition's consumer lag grows forever | Poison message redelivered at the head of the partition | Bounded attempts, retry topics, dead letter queue |
+| Every server crashes on the same input or config | Query or config of death, spread by retries or a global push | Validate generated input like user input; stage config; keep last good |
+| A 200 response with an error inside; SLO looks fine | Status codes that lie | Use real status codes and structured error bodies |
 
 ### 2.9 Worked example: Snip
 
@@ -456,7 +682,8 @@ flowchart TB
 |---|---|---|
 | Business | Redirects are critical (broken links everywhere); creating links is less so | Redirect SLO 99.9%; create can return 503 under trouble |
 | Dependencies | One hard dependency: Postgres | Timeouts + circuit breaker; stale-on-error cache for redirects |
-| Idempotency | Redirect GET is safe to retry; POST /links is not (would create two codes) | nginx retries GETs only; idempotency keys later |
+| Idempotency | Redirect GET is safe to retry; POST /links is not (would create two codes) | nginx retries GETs only; `POST /links` accepts an `Idempotency-Key` (added in Topic 11) |
+| Error classes | Taken alias (409) is a business answer; a DB timeout is a sick dependency | Breaker counts only connection errors and timeouts (the Topic 09 bug, §1.10) |
 | Data | Losing a just-created link is bad but rare | Async Postgres replica later (Topic 05); RPO of seconds is acceptable |
 | Infrastructure | Single host today | Liveness ≠ readiness; LB routes around dead replicas |
 | Operations | Solo maintainer | Simple, automatic behaviour; a script to practise failures |
@@ -621,7 +848,42 @@ Source: [AWS, "Summary of the Amazon S3 Service Disruption in the Northern Virgi
 
 Source: [Cloudflare, "Details of the Cloudflare outage on July 2, 2019"](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/)
 
-### 4.6 Patterns across these incidents
+### 4.6 Google Cloud, June 12, 2025: a blank field, a null pointer, and no backoff
+
+**Context:** Service Control is the Google component that checks authorisation, policy and quota for API requests across Google Cloud and Google Workspace. It runs in every region and reads quota policy from Spanner tables that replicate globally.
+
+**What broke:** From about 10:49 PDT, Google Cloud and Workspace APIs returned `503`s worldwide. Most regions recovered within about two hours; us-central1 took about three, and some products had a longer tail of recovery [17].
+
+**Root cause:**
+- On May 29, a new feature added a quota-policy check to Service Control. The new code path was only reached by a particular kind of policy, so the region-by-region rollout never exercised it. In Google's words, the change "did not have appropriate error handling nor was it feature flag protected."
+- On June 12, a policy change containing **unintended blank fields** was written to Spanner and replicated to every region within seconds. Every Service Control instance that read it followed the new path, hit a **null pointer**, and crashed. On restart it read the same policy and crashed again: a global **crash loop**, caused by one piece of poison configuration.
+- Engineers identified the cause and had a "red button" (disable the path) ready in about 25 minutes. But as Service Control tasks restarted in the largest region, they **all hit the same Spanner table at once**. "Service Control did not have the appropriate randomized exponential backoff implemented to avoid this." The herd overloaded the database, and us-central1 needed throttled restarts and traffic moved to other databases to recover.
+
+**Fix:** The red button disabled the failing path. Long-term commitments included: modularise Service Control so a failing check **fails open** and API serving continues; put critical binary changes behind feature flags that are off by default; improve static analysis and testing for error handling; audit systems for randomised exponential backoff; and propagate globally replicated data incrementally rather than everywhere at once.
+
+**Lesson:** this outage is the error-handling section in one story. An unhandled **permanent** error (a null pointer on bad input) was turned into a total outage by a **fail-closed** policy check, spread instantly by **unstaged data**, and prolonged by **retries without jitter**. Each layer had a standard defence that was missing.
+
+Source: [Google Cloud, "Multiple GCP products are experiencing Service issues," incident report](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW)
+
+### 4.7 Cloudflare, November 18, 2025: an `unwrap()` on a file that got too big
+
+**Context:** Cloudflare's proxy runs a Bot Management module on every request. The module loads a "feature file" of machine-learning features that is regenerated every five minutes from a ClickHouse query and pushed to the whole network.
+
+**What broke:** From 11:20 UTC, a large share of Cloudflare's traffic received `5xx` errors, and with it a large share of the web. Core traffic was mostly flowing again by 14:30; everything was resolved at 17:06 [18].
+
+**Root cause:**
+- A ClickHouse permissions change (deployed 11:05) made the metadata query behind the feature file return **duplicate rows**, so the file roughly **doubled in size**.
+- The proxy preallocates memory for at most **200 features** (about 60 were in use). The new file exceeded the limit. In the newer FL2 proxy, written in Rust, the error was handled with `unwrap()`, which **panics** on an error: `thread fl2_worker_thread panicked: called Result::unwrap() on an Err value`. Panicking workers returned `5xx`.
+- In the older FL proxy the same file produced no errors, but every request got a bot score of **zero**, so customers with rules blocking bots blocked real users: a silent, wrong fallback.
+- Because the ClickHouse cluster was being updated gradually, each five-minute regeneration produced either a good or a bad file depending on which node ran the query. The network **failed, recovered and failed again**, which at first looked like an attack. It settled into failure once every node produced bad files.
+
+**Fix:** Stop generating and propagating the bad file, insert a known-good one, restart the proxies. Long-term: **treat Cloudflare-generated configuration files with the same validation as user input**, add more global kill switches for features, stop core dumps and error reports from consuming system resources during an incident, and review the failure modes of error conditions across all core proxy modules.
+
+**Lesson:** internal, generated data is still input. A hard limit is fine, but **exceeding it is a classification decision**: "keep the last good file and alert" is very different from "crash the worker". And as with Cloudflare's 2019 outage (§4.5), a global config push with no staged rollout turned one bad file into a global outage.
+
+Source: [Cloudflare, "Cloudflare outage on November 18, 2025"](https://blog.cloudflare.com/18-november-2025-outage/)
+
+### 4.8 Patterns across these incidents
 
 | Incident | Trigger | Correlated? | Made worse by | Key missing defence |
 |---|---|---|---|---|
@@ -630,8 +892,10 @@ Source: [Cloudflare, "Details of the Cloudflare outage on July 2, 2019"](https:/
 | Meta 2021 | Command + tool bug | Yes (whole backbone) | DNS health design, no out-of-band access | Guard rails; independent recovery access |
 | S3 2017 | Typo in a command | Yes (shared subsystem) | Untested cold restart; status page on S3 | Rate-limited removals; cells |
 | Cloudflare 2019 | Bad regex in config | Yes (every server) | No staged rollout for config | Staged rollout; bounded regex |
+| Google Cloud 2025 | Blank fields in replicated policy data | Yes (every region in seconds) | Fail-closed check; restarts without backoff | Error handling + feature flag; fail open; jittered backoff |
+| Cloudflare 2025 | Generated file over a size limit | Yes (every proxy) | `unwrap()` panic; flapping looked like an attack | Validate generated config; keep last good; kill switch |
 
-The pattern to remember for interviews: **big outages come from correlated faults (changes, configs, shared dependencies), and long outages come from untested recovery paths.**
+The pattern to remember for interviews: **big outages come from correlated faults (changes, configs, shared dependencies), and long outages come from untested recovery paths.** The two 2025 incidents add a third: **an unhandled error on bad internal data is a correlated fault**, because every server reads the same data.
 
 ---
 
@@ -668,6 +932,21 @@ Active–passive is simpler for writes but risks lost writes on failover and slo
 **Q8. "What are RPO and RTO? How do they affect the design?"**
 §1.8. RPO 0 needs synchronous replication or consensus (higher write latency); RTO near 0 needs hot standby or active–active.
 
+**Q9. "How do you decide which errors to retry?"**
+Ask three questions (§1.10): is it transient, is the operation safe to repeat, and is there budget left? Retry `UNAVAILABLE`/503 and timeouts on reads, with backoff, jitter and a retry budget, at one layer. Never retry caller errors, business rules or bugs. Retry a timed-out write only with an idempotency key. Respect `Retry-After` and "overloaded; don't retry" signals.
+
+**Q10. "What should a circuit breaker count as a failure?"**
+Only evidence that the dependency is sick: timeouts, connection failures, 503s from it. Not 404s, conflicts or validation errors, which are the dependency working. Tell the Snip story: a base-class exception list made "alias already taken" open the breaker, and healthy-database creates got 503s. Fix: allow-list, plus an outcome label on every call so it is visible.
+
+**Q11. "A payment request to your provider times out. What do you do?"**
+The outcome is unknown. Don't blindly retry and don't report failure. Retry with the *same* idempotency key (generated before the first attempt), within the deadline; if still unknown, record the payment as pending and reconcile (query the provider by key, or wait for its webhook). Tell the user it is being confirmed, not that it failed.
+
+**Q12. "How would you handle failures in a queue consumer?"**
+Classify: transient errors go to delayed retry queues with backoff; permanent errors go straight to a dead letter queue; unknown errors get bounded attempts then the DLQ. The DLQ has an owner, alerts on depth and age, the payload plus error metadata, and a redrive tool, so consumers must be idempotent. If ordering matters per key, park the key rather than skip the message.
+
+**Q13. "Your rate limiter (or auth service) is down. Fail open or fail closed?"**
+Depends on what the check protects. Capacity protection (rate limits, quotas) fails open, ideally with a local fallback limit: Google Cloud 2025 is the example of a quota check that took everything down. Security checks (authentication, authorisation) fail closed. Say which you chose and that you test it.
+
 ### 5.2 Mistakes that cost points
 - Saying "add a replica" without thinking about **correlated failures** (same AZ, same deploy, same config).
 - Promising five nines without a plan for automated detection and recovery.
@@ -676,6 +955,10 @@ Active–passive is simpler for writes but risks lost writes on failover and slo
 - Treating failover as free: no mention of lost writes, split brain or fencing.
 - Forgetting the human side: deploys and config pushes cause most outages.
 - Ignoring recovery: cold caches, backlogs and thundering herds after the fix.
+- Treating "errors" as one number: no difference between caller errors, business rules, dependency failures and bugs.
+- Retrying a timed-out write without an idempotency key, or generating a new key on every attempt.
+- Proposing a fallback without saying how it is tested, or one that hits the same failing dependency.
+- A queue design with no answer for a message that always fails.
 
 ### 5.3 Follow-ups an interviewer will push with
 - "A whole region goes down. What happens?" (Static stability, DNS failover, data replication lag, RPO.)
@@ -683,6 +966,9 @@ Active–passive is simpler for writes but risks lost writes on failover and slo
 - "How do you deploy without downtime?" (Rolling or blue/green, canaries, backward-compatible schema changes, staged config.)
 - "How would you know you're violating your SLO before users complain?" (Burn-rate alerts.)
 - "What's the availability of a 5-node Raft cluster with 99% nodes?" (k-of-n maths: about 99.999%.)
+- "Service A calls B calls C, each with a 2-second timeout. The user's request has 1 second. What goes wrong?" (No deadline propagation: zombie work, retries that can't finish; pass the remaining budget.)
+- "A downstream returns 404. What do you return?" (Translate: it depends on what the 404 means for *your* caller; usually not a 404.)
+- "Your DLQ has 2 million messages. Now what?" (Find the dominant error class first, fix the cause, then redrive at a rate the system can absorb, with idempotent consumers.)
 
 ---
 
@@ -770,3 +1056,18 @@ The frozen-DB failure was real: the first version of the code had connect and st
 14. Martin Kleppmann, *Designing Data-Intensive Applications*, O'Reilly, 2017. Ch. 1 (reliability), ch. 5 (replication and failover), ch. 8 (the trouble with distributed systems), ch. 9 (consistency and consensus).
 15. Michael T. Nygard, *Release It! Design and Deploy Production-Ready Software*, 2nd ed., Pragmatic Bookshelf, 2018. Part I: stability antipatterns and patterns.
 16. Mor Harchol-Balter, *Performance Modeling and Design of Computer Systems: Queueing Theory in Action*, Cambridge University Press, 2013.
+
+**Error handling (§1.10) and the 2025 incidents**
+17. Google Cloud, "Multiple GCP products are experiencing Service issues" incident report (June 12, 2025). https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW
+18. Cloudflare, "Cloudflare outage on November 18, 2025." https://blog.cloudflare.com/18-november-2025-outage/
+19. AWS Builders' Library, "Avoiding fallback in distributed systems." https://aws.amazon.com/builders-library/avoiding-fallback-in-distributed-systems/
+20. AWS Builders' Library, "Making retries safe with idempotent APIs." https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/
+21. gRPC, "Status codes and their use in gRPC." https://grpc.io/docs/guides/status-codes/
+22. gRPC, "Deadlines." https://grpc.io/docs/guides/deadlines/
+23. Stripe, "Idempotent requests" (API reference) and Brandur Leach, "Designing robust and predictable APIs with idempotency" (2017). https://docs.stripe.com/api/idempotent_requests and https://stripe.com/blog/idempotency
+24. Beyer et al. (eds.), *Site Reliability Engineering*, ch. 21 "Handling Overload" (criticality, adaptive throttling, retry budgets, "overloaded; don't retry"). https://sre.google/sre-book/handling-overload/
+25. Netflix Technology Blog, "Keeping Netflix Reliable Using Prioritized Load Shedding" (2020). https://netflixtechblog.com/keeping-netflix-reliable-using-prioritized-load-shedding-6cc827b02f94
+26. Uber Engineering, "Building Reliable Reprocessing and Dead Letter Queues with Apache Kafka" (2018). https://www.uber.com/blog/reliable-reprocessing/
+27. AWS, "Using dead-letter queues in Amazon SQS" (developer guide). https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html
+28. Google, "AIP-193: Errors." https://google.aip.dev/193
+29. IETF, RFC 9457, "Problem Details for HTTP APIs" (2023). https://www.rfc-editor.org/rfc/rfc9457.html
