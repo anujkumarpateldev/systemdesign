@@ -12,6 +12,7 @@ Scalability (Topic 02) gave Snip many replicas. Availability (Topic 03) taught t
 - Describe leader election, split brain, epochs/terms, and why "exactly one leader" can't be guaranteed.
 - Explain consensus at whiteboard level: what problem it solves, majority quorums, Raft's terms and log, FLP, and what consensus costs in latency.
 - Design **idempotent** APIs and consumers, and explain why "exactly-once" means at-least-once plus deduplication.
+- Explain **two-phase commit**, why it blocks, and when to use **sagas** with compensations and a **transactional outbox** instead.
 - Avoid coordination where you can: partitioning, single writers, commutative operations.
 - Tell the stories of real concurrency failures at AWS, Flexcoin, Poloniex, Starbucks and Cloudflare, and Jepsen's finding that etcd locks don't guarantee mutual exclusion.
 
@@ -38,6 +39,8 @@ Scalability (Topic 02) gave Snip many replicas. Availability (Topic 03) taught t
 | **Mike Burrows, "The Chubby lock service for loosely-coupled distributed systems" (OSDI 2006)** | Coarse-grained locks, leader election in practice, sequencers (fencing) |
 | **Diego Ongaro and John Ousterhout, "In Search of an Understandable Consensus Algorithm" (Raft, USENIX ATC 2014)** | Terms, leader election and log replication you can explain in an interview |
 | **Hunt, Konar, Junqueira, Reed, "ZooKeeper: Wait-free coordination for Internet-scale systems" (USENIX ATC 2010)** | Coordination as a service: ephemeral and sequential nodes, watches, recipes |
+| **Hector Garcia-Molina and Kenneth Salem, "Sagas" (SIGMOD 1987)** | Long-running operations as local transactions plus compensations, instead of one distributed transaction |
+| **Jim Gray and Leslie Lamport, "Consensus on Transaction Commit" (ACM TODS 2006)** | Why 2PC blocks, and how replicating the coordinator with consensus fixes it |
 | **Bailis et al., "Coordination Avoidance in Database Systems" (VLDB 2015)** | When you can skip coordination entirely and stay correct |
 
 ---
@@ -188,7 +191,7 @@ What the numbers teach:
 
 - **The naive version is fastest and wrong.** Under contention it's obviously wrong (93% lost). Under low contention it's *subtly* wrong: 0.7% lost, the kind of bug that shows up as "the numbers are a bit off" months later. This is why races survive code review and tests.
 - **Atomic updates win both ways.** Correct, no retries, highest throughput. Prefer them whenever the change fits in one statement.
-- **One hot row has a hard ceiling.** Even the best strategy did ~1,900 updates/s on one row: each update holds the row lock until its commit, so the row behaves like a single-server queue (Topic 04 §1.5). More replicas can't raise that ceiling. Only spreading the writes can (sharded counters, batching, §1.11).
+- **One hot row has a hard ceiling.** Even the best strategy did ~1,900 updates/s on one row: each update holds the row lock until its commit, so the row behaves like a single-server queue (Topic 04 §1.5). More replicas can't raise that ceiling. Only spreading the writes can (sharded counters, batching, §1.12).
 - **Optimistic concurrency is great at low contention and terrible at high contention.** With 1,000 rows it matched pessimistic locking with 25 retries. On one row each success cost ~7 failed attempts and throughput fell 5×. Pick OCC when conflicts are rare.
 - **SERIALIZABLE is correct by default but pays in aborts.** Even spread over 1,000 rows it aborted 237 times, more than OCC, because Postgres tracks reads at page granularity and some conflicts are false positives [12]. Keep the retry loop and keep transactions small.
 
@@ -389,7 +392,7 @@ Real-world details worth knowing:
 
 #### Two-phase commit is not consensus
 
-**2PC** makes a transaction commit atomically across several databases: a coordinator asks everyone to *prepare*, then tells everyone to *commit*. It needs **every** participant to vote yes, and if the coordinator crashes after prepare, participants are stuck holding locks until it recovers (it **blocks**). Consensus needs only a majority and keeps going. Modern distributed databases (Spanner, CockroachDB) run 2PC across shards where each participant is itself a consensus group, so no single crash blocks it. Across services, prefer sagas and idempotent steps (Topic 08) to distributed transactions.
+**2PC** makes a transaction commit atomically across several databases: a coordinator asks everyone to *prepare*, then tells everyone to *commit*. It needs **every** participant to vote yes, and if the coordinator crashes after prepare, participants are stuck holding locks until it recovers (it **blocks**). Consensus needs only a majority and keeps going. Modern distributed databases (Spanner, CockroachDB) run 2PC across shards where each participant is itself a consensus group, so no single crash blocks it. §1.11 covers 2PC, sagas and the outbox in depth.
 
 ### 1.10 Idempotency and "exactly once"
 
@@ -434,7 +437,93 @@ sequenceDiagram
     S-->>C: 201 abc  Idempotent-Replayed: true
 ```
 
-### 1.11 Coordination avoidance: the best lock is no lock
+### 1.11 Distributed transactions: 2PC, sagas and the outbox
+
+Everything so far protected state in **one** store. The harder case is one business operation that writes to **several**: debit an account in one database and credit it in another, or "place order" touching orders, payments and inventory owned by three services. The question is atomicity across stores: either every write happens, or none does. (Whether readers on replicas see those writes in order is consistency, covered in Topic 05. This section is only about how the writers coordinate.)
+
+There are three families of answers, from strongest to most practical:
+
+| Approach | Atomic? | Isolated? | Blocks on a crash? | Where it fits |
+|---|---|---|---|---|
+| **Two-phase commit (2PC / XA)** | Yes | Yes, locks held until commit | Yes, if the coordinator dies after *prepare* | Inside one distributed database; a few homogeneous stores you operate |
+| **2PC over consensus groups** (Spanner, CockroachDB) | Yes | Yes | No single crash blocks it | When you buy a database that does it for you |
+| **Saga** (local transactions + compensations) | Eventually: completes or is compensated | **No**: other operations see intermediate states | No | Across services and third-party APIs |
+| **Outbox** (write + "message to send" in one local transaction) | The write and the event, yes | n/a | No | The glue under sagas and any "update DB and publish event" |
+
+#### Two-phase commit: how it works and where it hurts
+
+```mermaid
+sequenceDiagram
+    participant Co as Coordinator
+    participant A as DB A (debit)
+    participant B as DB B (credit)
+    Co->>A: PREPARE
+    Co->>B: PREPARE
+    A-->>Co: yes (durable, locks held)
+    B-->>Co: yes (durable, locks held)
+    Note over Co: writes COMMIT to its own log: the point of no return
+    Co->>A: COMMIT
+    Co->>B: COMMIT
+    A-->>Co: done (locks released)
+    B-->>Co: done (locks released)
+```
+
+1. **Prepare.** The coordinator asks each participant to do all the work and make it durable, but not commit. A participant that votes *yes* gives up its right to abort: it must commit later if told to, even after a crash and restart.
+2. **Decide.** If every participant voted yes, the coordinator writes *commit* to its own log. That log write, not any participant's, is the moment the transaction commits. Any *no* or timeout means abort.
+3. **Commit.** The coordinator tells everyone the outcome and retries until each one acknowledges.
+
+The weakness is the window between steps 1 and 3. A participant that voted yes and then loses the coordinator is **in doubt**: it can't commit (maybe someone voted no) and can't abort (maybe the coordinator already decided commit), so it holds its row locks until the coordinator comes back [25 ch. 9]. Postgres's own documentation is blunt about this: a prepared transaction "continues to hold whatever locks it held", "it is unwise to leave transactions in the prepared state for a long time", and `PREPARE TRANSACTION` "is not intended for use in applications" but for external transaction managers [27].
+
+Other costs: at least two round trips plus forced log writes per transaction; every participant must support prepare (most queues, caches, email providers and third-party APIs don't); and the slowest participant sets the latency for all.
+
+**Fixing the blocking problem** is where consensus comes back in. Gray and Lamport's *Paxos Commit* replicates the coordinator's decision with consensus so it survives the coordinator's crash [28]. Spanner does the practical version: each shard is a Paxos group, and 2PC runs across groups, so a "participant" or "coordinator" is never a single machine that can disappear [29]. That is why "use a database that supports distributed transactions" is a good interview answer *within* one system, and why 2PC across independently run services is usually a bad one.
+
+#### Sagas: give up isolation, keep (eventual) atomicity
+
+A **saga** (Garcia-Molina and Salem, 1987) splits a long operation into a sequence of local transactions T1, T2, …, Tn, each with a **compensating transaction** C1, …, Cn that semantically undoes it [30]. If step Tk fails, the saga runs Ck−1 … C1 in reverse. The guarantee: either all of T1..Tn commit, or the completed ones are compensated. Each step commits on its own, so no locks are held across services.
+
+Example, "place order":
+
+| Step | Transaction | Compensation |
+|---|---|---|
+| 1 | Orders: create order `PENDING` | Mark order `CANCELLED` |
+| 2 | Inventory: reserve items | Release reservation |
+| 3 | Payments: charge card | Refund |
+| 4 | Orders: mark `CONFIRMED` | (last step, a "pivot": after it, only forward) |
+
+Two ways to drive it:
+
+- **Orchestration.** One orchestrator (a service, or a workflow engine such as Temporal or AWS Step Functions) tells each participant what to do and records progress durably. Easy to see and debug; the orchestrator's state must survive crashes, and two orchestrator instances must not drive the same saga (a lease with fencing, §1.7, or a single owner per saga ID, §1.12).
+- **Choreography.** Each service reacts to the previous one's event ("OrderCreated" → inventory reserves → "ItemsReserved" → payments charges). No central component, but the flow lives in no single place and is harder to change.
+
+What sagas demand, and what candidates usually forget:
+
+| Rule | Why |
+|---|---|
+| **Every step and every compensation is idempotent** | The orchestrator retries after timeouts and the broker redelivers (§1.10). Pass the saga ID plus step name as the idempotency key downstream |
+| **Compensations must be able to succeed** | A refund can't fail for "insufficient funds" the way a charge can; design them to be retried until done, and alert a human if they truly can't |
+| **No isolation: handle the anomalies** | Other requests see the `PENDING` order and the reserved stock. Use **semantic locks** (status fields such as `PENDING` that other operations respect), commutative updates, and reread-before-act, because a saga can produce the lost updates and dirty reads that §1.4 warns about at the database level [31] |
+| **Some actions can't be undone** | An email sent or a shipment dispatched. Order steps so these come last, after the pivot, or make the "compensation" a follow-up apology/return |
+
+#### The outbox: "update the database and publish an event" atomically
+
+Each saga step must do two things: commit its local change and tell the next participant. Doing them separately is the **dual write** problem. Commit then publish, and a crash in between loses the event; publish then commit, and a rollback leaves an event for something that never happened.
+
+The **transactional outbox** fixes it with a local transaction instead of 2PC: insert the event into an `outbox` table **in the same transaction** as the business change, and have a relay publish rows from that table to the broker, either by polling the table or by tailing the database's log (Debezium-style change data capture) [32].
+
+```mermaid
+flowchart LR
+    API[Service] -->|"one local transaction"| T[("orders + outbox tables")]
+    R[Relay: poll or tail the log] --> T
+    R -->|publish, at-least-once| Q[[Broker]]
+    Q --> C[Consumer: dedup by event ID]
+```
+
+The relay can crash after publishing but before marking the row sent, so it publishes **at least once**, and consumers must dedupe by event ID (§1.10) [32]. The outbox moves coordination from "two systems agree" to "one database commits, and everything downstream is idempotent", which is the recurring trick of this whole topic. Kafka's own transactions use the same shape internally: a transaction coordinator runs a two-phase protocol and writes commit markers into the log [18].
+
+Interview phrasing: "Within one database I'd use a transaction. Across shards of one database I'd rely on its distributed transactions, which are 2PC over consensus groups. Across services I'd use a saga with idempotent steps and compensations, an outbox so each step's write and event commit together, and semantic locks for the isolation the saga doesn't give me."
+
+### 1.12 Coordination avoidance: the best lock is no lock
 
 Coordination is expensive (round trips, contention, unavailability during partitions). The strongest designs remove the need for it (Bailis et al. [14]):
 
@@ -449,7 +538,7 @@ Coordination is expensive (round trips, contention, unavailability during partit
 
 Interview phrasing: "I'd first see if the operation can be made commutative or partitioned so it needs no coordination; for the invariants that truly need it (uniqueness, non-negative balances), I'd enforce them at the database with a constraint or conditional write."
 
-### 1.12 Trade-offs summary
+### 1.13 Trade-offs summary
 
 | Option | Gains | Costs | Use when |
 |---|---|---|---|
@@ -462,6 +551,8 @@ Interview phrasing: "I'd first see if the operation can be made commutative or p
 | Lease + fencing token | Safe mutual exclusion | Resource must check tokens; a consensus store to run | Single writer to a resource that can check tokens |
 | Leader election | Simple single-writer logic | Failover gaps; split-brain risk; leader is a bottleneck | Schedulers, primaries, controllers; prefer one leader per shard |
 | Consensus (Raft/Paxos) | Agreement despite crashes | Majority round trip per write; 3–5 nodes; cross-region latency | Small, critical metadata; use a service, don't write one |
+| Two-phase commit | Atomic, isolated multi-store writes | Blocks with locks held if the coordinator dies; every participant must support prepare | Inside one distributed database (2PC over consensus groups); rarely across services |
+| Saga + outbox | Multi-service workflows with no cross-service locks | No isolation; compensations to design; every step idempotent | Orders, bookings, payments spanning services or third-party APIs |
 | Idempotency keys | Safe retries for non-idempotent operations | Storage, expiry, careful atomicity | Every create/charge API that clients retry |
 | Coordination avoidance | Scales without contention, survives partitions | Restricts which invariants you can enforce; merge logic | Counters, IDs, logs, anything commutative or partitionable |
 
@@ -506,7 +597,7 @@ flowchart TB
 | **Check-then-act** | Do we check existence/availability before inserting/acting? | Unique constraint; conditional write; insert-and-handle-conflict | §1.5: one alias given to 23 users |
 | **Retries and duplicates** | Can the same request arrive twice? | Idempotency keys; natural idempotency (set, not increment); dedup tables | Snip's `POST /links` before stage 11 |
 | **Long-lived actors** | Workers or leaders that keep acting on a belief ("I hold the lock")? | Fencing tokens; check lease before each side effect; idempotent steps | AWS DNS Enactor acted on a stale check (§4.1) |
-| **Multi-step workflows** | Is a business operation several writes across services? | Saga with idempotent, compensable steps; outbox (Topic 08). Avoid distributed locks across services | |
+| **Multi-step workflows** | Is a business operation several writes across services or stores? | One database: a transaction. Shards of one database: its distributed transactions. Across services: saga with idempotent, compensable steps and an outbox (§1.11). Avoid 2PC and distributed locks across services | Postgres warns prepared transactions hold their locks [27] |
 
 ### 2.4 Traffic level
 
@@ -559,7 +650,7 @@ flowchart TB
 | Duplicates (two charges, two orders, two links) | Retries without idempotency; double-click | Idempotency keys stored atomically with the effect |
 | Two users own the same unique thing | Check-then-insert | Unique constraint; handle the conflict error |
 | Negative balance / oversold inventory | Check-then-act on a quantity | Conditional update `... WHERE qty >= n`, check rows affected |
-| Throughput flat no matter how many replicas | Hot row lock or a global mutex | Shard the hot key, batch, or remove the lock (§1.11) |
+| Throughput flat no matter how many replicas | Hot row lock or a global mutex | Shard the hot key, batch, or remove the lock (§1.12) |
 | Sporadic `deadlock detected` errors | Transactions lock rows in different orders | Lock in a consistent order; keep transactions short; retry on deadlock |
 | Many `could not serialize access` errors | SERIALIZABLE under contention | Retry loop with jitter; reduce transaction scope; use atomic updates where possible |
 | Two nodes both acting as leader | Lease expired during a pause; no fencing | Term/epoch on every write, rejected when stale |
@@ -720,6 +811,13 @@ This is an analysis rather than an outage, but it's the most rigorous public dem
 **"How do you run a cron job exactly once across 10 servers?"**
 Leader election with a lease (or a managed scheduler), plus idempotent jobs keyed by `(job, scheduled_time)` with a unique constraint, so that if two leaders briefly overlap the second run is a no-op. Mention that "exactly one leader" can't be guaranteed [15].
 
+**"An order touches orders, inventory and payments services. How do you keep them consistent?"**
+1. Rule out 2PC across services: not every participant supports prepare, and a coordinator crash leaves locks held (§1.11).
+2. Saga: local transactions with compensations (release stock, refund), driven by an orchestrator that records progress durably.
+3. Each step writes its change and its outgoing event in one transaction (outbox); a relay publishes at-least-once.
+4. Every step and compensation is idempotent, keyed by saga ID + step.
+5. No isolation: a `PENDING` status as a semantic lock, irreversible steps (emails, shipping) after the pivot, and a reconciliation job for stuck sagas.
+
 **"Explain how Raft works" / "What is consensus for?"**
 The five sentences in §1.9, majority quorums (2f+1), terms as fencing, the cost (a majority round trip per write), and that you'd use etcd/ZooKeeper/a database built on it rather than write your own.
 
@@ -733,6 +831,8 @@ Atomic increments for moderate traffic; for a viral hot key, sharded counters (N
 - **Using a distributed lock for correctness without fencing,** or not knowing why a lease can be held by two clients.
 - **Ordering events with wall-clock timestamps from different machines.**
 - **Claiming exactly-once delivery.** Say at-least-once plus idempotent processing.
+- **Proposing 2PC across microservices** without mentioning blocking, or a saga without mentioning compensations, idempotency and the missing isolation.
+- **Dual writes:** "save to the database, then publish to Kafka" with no outbox.
 - **Inventing a consensus protocol** or using an even-sized quorum.
 - **Putting a global lock on the hot path** and then wondering why adding servers doesn't help.
 - **Ignoring retries:** designing a non-idempotent `POST` and also saying "the client retries on timeout".
@@ -746,6 +846,8 @@ Atomic increments for moderate traffic; for a viral hot key, sharded counters (N
 - "The idempotent request is still running when the retry arrives. What does the retry see?"
 - "Why five ZooKeeper nodes and not four or six?"
 - "What's the difference between 2PC and consensus?"
+- "Your saga's refund step keeps failing. Now what?" (Retry idempotently; compensations must be designed to succeed; alert and hand to a human; §1.11.)
+- "Why not just use XA transactions across the services?"
 - "Can you avoid needing the lock at all?"
 
 ---
@@ -865,6 +967,9 @@ The Postgres log showed 9 `duplicate key value violates unique constraint "idemp
 - **[17]** Kubernetes documentation, "Kubernetes API Concepts: resource versions" and "Leases." https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions and https://kubernetes.io/docs/concepts/architecture/leases/
 - **[18]** Apache Kafka, "KIP-98: Exactly Once Delivery and Transactional Messaging" and "KIP-500: Replace ZooKeeper with a Self-Managed Metadata Quorum." https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging and https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum
 - **[23]** PostgreSQL documentation, "Transaction Isolation" and "Explicit Locking." https://www.postgresql.org/docs/16/transaction-iso.html and https://www.postgresql.org/docs/16/explicit-locking.html
+- **[27]** PostgreSQL documentation, "PREPARE TRANSACTION." https://www.postgresql.org/docs/16/sql-prepare-transaction.html
+- **[31]** Chris Richardson, microservices.io, "Pattern: Saga." https://microservices.io/patterns/data/saga.html
+- **[32]** Chris Richardson, microservices.io, "Pattern: Transactional outbox." https://microservices.io/patterns/data/transactional-outbox.html
 
 **Papers**
 
@@ -877,6 +982,9 @@ The Postgres log showed 9 `duplicate key value violates unique constraint "idemp
 - **[20]** Cary Gray and David Cheriton, "Leases: An Efficient Fault-Tolerant Mechanism for Distributed File Cache Consistency," SOSP 1989.
 - **[21]** Michael Fischer, Nancy Lynch, Michael Paterson, "Impossibility of Distributed Consensus with One Faulty Process," JACM 32(2), 1985.
 - **[24]** Leslie Lamport, "Paxos Made Simple," ACM SIGACT News, 2001.
+- **[28]** Jim Gray and Leslie Lamport, "Consensus on Transaction Commit," ACM TODS 31(1), 2006. https://www.microsoft.com/en-us/research/publication/consensus-on-transaction-commit/
+- **[29]** James Corbett et al., "Spanner: Google's Globally-Distributed Database," OSDI 2012. https://research.google/pubs/spanner-googles-globally-distributed-database-2/
+- **[30]** Hector Garcia-Molina and Kenneth Salem, "Sagas," SIGMOD 1987. https://www.cs.princeton.edu/research/techreps/598
 
 **Books**
 

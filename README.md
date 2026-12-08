@@ -27,7 +27,7 @@ Every topic is grounded in **real products and real production incidents**. Inci
 
 The order is deliberate. Scalability, availability and performance are the "-ilities" that every later topic trades off against. Consistency explains why the data-layer topics are hard. Caching, databases and queues are the tools. Observability and security make it production-grade.
 
-Topic 11 (Concurrency & Coordination) was added after the original ten. It builds on 02 and 03 (more replicas and more retries mean more races) and can be read any time after them; 05, 07 and 08 refer back to it for replicas, ID generation and idempotent consumers.
+Topic 11 (Concurrency & Coordination) was added after the original ten. It covers races and locks, leases and fencing tokens, leader election, consensus (Raft, Paxos, ZooKeeper, etcd), idempotency, and distributed transactions (2PC, sagas, the outbox). It builds on 02 and 03 (more replicas and more retries mean more races) and can be read any time after them; 05, 07 and 08 refer back to it for replicas, ID generation and idempotent consumers.
 
 > Topic 01 (Fundamentals) is a short primer and will be written after Scalability, because the Scalability doc already covers the core vocabulary.
 
