@@ -17,6 +17,13 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://snip:snip@db:5432/snip
       STALE_CACHE_SIZE: ${STALE_CACHE_SIZE:-10000}  # 0 = no degraded mode (Topic 03 experiment)
+      # Stage 09: traces go to Jaeger over OTLP/HTTP. Sampling is "head" sampling:
+      # the root decides, and the decision travels with the trace context.
+      OTEL_SERVICE_NAME: snip
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_TRACES_SAMPLER: parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG: ${TRACE_SAMPLE_RATIO:-1.0}
+      METRICS_LABEL_BY_RAW_PATH: ${METRICS_LABEL_BY_RAW_PATH:-0}  # 1 = the cardinality experiment
     depends_on:
       db:
         condition: service_healthy
@@ -30,3 +37,17 @@ services:
       - "8080:80"
     depends_on:
       - api
+
+  # Stage 09: observability
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
+    ports:
+      - "9090:9090"   # UI: graphs at /graph, alerts at /alerts, targets at /targets
+
+  jaeger:
+    image: jaegertracing/jaeger:2.11.0   # all-in-one, in-memory storage: for the lab only
+    ports:
+      - "16686:16686" # UI

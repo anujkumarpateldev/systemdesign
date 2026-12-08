@@ -1,0 +1,112 @@
+# Stage 09: SLOs for Snip as Prometheus rules (Topic 09 §1.7 and §1.8).
+#
+# SLO 1, availability: 99.9% of requests to each user-facing route do not fail with a 5xx.
+#   A stale redirect (degraded mode) is a 302, so it counts as good. A 404 is good too:
+#   the service answered correctly.
+# SLO 2, latency: 99% of redirects are served in under 100 ms (inside the API).
+#
+# Alerts follow the multi-window, multi-burn-rate recipe from the Site Reliability
+# Workbook, "Alerting on SLOs": page when the error budget burns 14.4x too fast over
+# 1 h (and still over the last 5 min), or 6x over 6 h (and still over 30 min).
+# The short window makes the alert reset quickly once the problem is fixed.
+#
+# Caveat, on purpose: these metrics come from inside the API. A request that nginx
+# fails (502 when a replica dies) never reaches the API and is INVISIBLE here.
+# probe.py is the black-box view that catches it. See Topic 09 §6.
+
+groups:
+  - name: snip-sli
+    rules:
+      # Error ratio per route over several windows: bad events / valid events.
+      - record: snip:request_errors:ratio_rate5m
+        expr: |
+          sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}",status=~"5.."}[5m]))
+          / sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}"}[5m]))
+      - record: snip:request_errors:ratio_rate30m
+        expr: |
+          sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}",status=~"5.."}[30m]))
+          / sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}"}[30m]))
+      - record: snip:request_errors:ratio_rate1h
+        expr: |
+          sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}",status=~"5.."}[1h]))
+          / sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}"}[1h]))
+      - record: snip:request_errors:ratio_rate6h
+        expr: |
+          sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}",status=~"5.."}[6h]))
+          / sum by (route) (rate(snip_http_requests_total{route=~"/links|/\\{code\\}"}[6h]))
+
+      # Latency SLI: share of redirects slower than 100 ms. Exact only because 0.1 is a
+      # bucket boundary in snip/observability.py.
+      - record: snip:redirect_slow:ratio_rate5m
+        expr: |
+          1 - (
+            sum(rate(snip_http_request_duration_seconds_bucket{route="/{code}",le="0.1"}[5m]))
+            / sum(rate(snip_http_request_duration_seconds_count{route="/{code}"}[5m]))
+          )
+      - record: snip:redirect_slow:ratio_rate1h
+        expr: |
+          1 - (
+            sum(rate(snip_http_request_duration_seconds_bucket{route="/{code}",le="0.1"}[1h]))
+            / sum(rate(snip_http_request_duration_seconds_count{route="/{code}"}[1h]))
+          )
+
+      # Percentiles are computed from MERGED histograms across replicas, never by
+      # averaging each replica's p99 (Topic 04 §1.3).
+      - record: snip:request_duration_seconds:p99_rate5m
+        expr: histogram_quantile(0.99, sum by (route, le) (rate(snip_http_request_duration_seconds_bucket[5m])))
+
+  - name: snip-slo-alerts
+    rules:
+      - alert: SnipErrorBudgetFastBurn
+        # 14.4x burn for 1 h = 2% of a 30-day budget gone in an hour.
+        expr: |
+          snip:request_errors:ratio_rate1h > (14.4 * 0.001)
+          and snip:request_errors:ratio_rate5m > (14.4 * 0.001)
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.route }} is burning its 99.9% error budget 14.4x too fast"
+          runbook: "Topic 09 §6: check /readyz, breaker state, DB health, recent deploys"
+
+      - alert: SnipErrorBudgetSlowBurn
+        # 6x burn for 6 h = 5% of the budget.
+        expr: |
+          snip:request_errors:ratio_rate6h > (6 * 0.001)
+          and snip:request_errors:ratio_rate30m > (6 * 0.001)
+        labels:
+          severity: page
+
+      - alert: SnipRedirectLatencyBudgetFastBurn
+        # Latency SLO is 99% < 100 ms, so the budget is 1% slow requests.
+        expr: |
+          snip:redirect_slow:ratio_rate1h > (14.4 * 0.01)
+          and snip:redirect_slow:ratio_rate5m > (14.4 * 0.01)
+        labels:
+          severity: page
+
+      # A CAUSE, not a symptom, so it opens a ticket instead of paging: with N replicas,
+      # losing one may cost users nothing (nginx retries reads). The SLO alerts above
+      # page if it does start to hurt.
+      #
+      # Why not the textbook `up == 0`? With DNS service discovery a dead container
+      # drops out of DNS, so Prometheus stops scraping it and its `up` series simply
+      # disappears: `up == 0` never fires. Alert on how many SHOULD be there instead.
+      # (Measured in Topic 09 §6: `docker kill` one replica, `up == 0` stays silent.)
+      - alert: SnipReplicasMissing
+        expr: count(up{job="snip"} == 1) < 3 or absent(up{job="snip"} == 1)
+        for: 30s
+        labels:
+          severity: ticket
+
+      - alert: SnipCircuitBreakerOpen
+        expr: max(snip_circuit_breaker_open) >= 1
+        for: 15s
+        labels:
+          severity: ticket
+
+      # Dead man's switch: always firing. Route it to an external service that pages
+      # when it STOPS arriving, which means the alerting pipeline itself is broken.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none

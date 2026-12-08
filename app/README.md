@@ -8,16 +8,20 @@ A URL shortener that grows one system design topic at a time. See the [roadmap](
 |---|---|---|
 | 02 | [Scalability](../topics/02-scalability/) | Stateless API, nginx load balancer, N replicas, `loadtest.py` |
 | 03 | [Availability](../topics/03-availability/) | Timeouts, circuit breaker, jittered retries for reads, stale-on-error degraded mode, `/livez` and `/readyz`, safe nginx retries, `probe.py` |
+| 09 | [Observability](../topics/09-observability/) | Prometheus `/metrics` (RED per route, DB calls by outcome, breaker state), JSON logs with request and trace ids, OpenTelemetry traces to Jaeger, SLO burn-rate alerts in `slo-rules.yml`, `slo.py` |
 | 11 | [Concurrency & Coordination](../topics/11-concurrency-and-coordination/) | `Idempotency-Key` on `POST /links`, custom aliases claimed by a unique constraint, `race.py` concurrency experiments |
 
 Files:
 - `snip/main.py`: the API.
 - `snip/resilience.py`: circuit breaker, backoff with full jitter, stale cache.
-- `nginx.conf`: load balancer; retries only idempotent requests, never on 503.
+- `snip/observability.py`: metrics, the per-request JSON log line, tracing setup (stage 09).
+- `nginx.conf`: load balancer; retries only idempotent requests, never on 503; JSON access log and `X-Request-ID` (stage 09).
+- `prometheus.yml`, `slo-rules.yml`: scrape every replica via DNS; SLIs, burn-rate alerts, dead man's switch (stage 09).
+- `slo.py`: SLO and health report from Prometheus, and a cardinality report (stage 09).
 - `loadtest.py`: throughput and latency percentiles (stage 02).
 - `probe.py`: request-based availability SLI, second by second (stage 03).
 - `race.py`: lost updates, check-then-act, fencing tokens and idempotent creates, run against real Postgres (stage 11).
-- `tests/`: unit tests for the resilience code, and for idempotent creates and aliases.
+- `tests/`: unit tests for the resilience code, idempotent creates and aliases, and the stage 09 metrics and logs.
 
 ## Run
 
@@ -39,6 +43,16 @@ python3 race.py lost-update            # needs psycopg; Postgres is published on
 python3 race.py check-act
 python3 race.py fencing
 python3 race.py idempotency
+```
+
+Stage 09 (observability):
+```bash
+# Prometheus: http://localhost:9090   Jaeger: http://localhost:16686
+python3 slo.py --watch 5               # SLIs, burn rates, breakers, firing alerts
+python3 slo.py cardinality
+docker compose logs -f api | grep snip.access
+METRICS_LABEL_BY_RAW_PATH=1 docker compose up -d --scale api=3   # the cardinality bomb
+TRACE_SAMPLE_RATIO=0.01 docker compose up -d --scale api=3       # 1% head sampling
 ```
 
 Unit tests:
@@ -115,9 +129,19 @@ The remaining cost is a ~2 s dip in throughput right after the freeze, while eac
 - Add `http_503` back to `proxy_next_upstream` in `nginx.conf` and stop the DB. Count how many more requests reach the API: that's retry amplification.
 - Run `curl localhost:8080/readyz` repeatedly during an outage and watch the breaker state.
 
+## Stage 09 results: seeing it
+
+Full write-up in [Topic 09 §6](../topics/09-observability/README.md#6-build-piece-snip-stage-09). Highlights:
+
+- **The logs found a real bug on the first run.** Three `409 alias already taken` in a row opened the circuit breaker, because `IntegrityError` is a subclass of `DBAPIError`, which counted as "database unavailable". Fixed, with a regression test.
+- **Kill a replica:** the probe and Prometheus both say 100%; only the nginx log shows `"upstream_status":"502, 302"` (a retried request). `up == 0` never fires, because the dead container vanishes from DNS discovery; alert on the expected replica count instead.
+- **Stop the DB for 30 s:** redirects stay at 100% (stale), creates burn their budget at ~666x; the fast-burn alert fired after 18 s and reset ~4 min 45 s after the last error (the 5-minute short window).
+- **Freeze the DB:** one trace shows the request giving up at 500 ms while its child `connect` span runs on for 2 s.
+- **Label by raw path:** 2,000 links took Prometheus from ~1,000 to ~80,000 series, and each scrape from 58 samples in 5 ms to ~26,000 in 530 ms.
+
 ## Run without Docker
 
 ```bash
 pip install -r requirements.txt
-uvicorn snip.main:app --port 8000      # uses SQLite by default
+uvicorn snip.main:app --port 8000      # uses SQLite by default; tracing is off unless OTEL_EXPORTER_OTLP_ENDPOINT is set
 ```
