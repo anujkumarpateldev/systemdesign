@@ -464,7 +464,7 @@ flowchart TB
 |---|---|---|---|
 | **Detection** | How fast must we know? | Burn-rate windows sized to the budget; black-box probes for total outages | |
 | **Actionability** | Does every page have a runbook and an owner? | Alert reviews; delete or downgrade unactionable alerts | |
-| **Change correlation** | Can we see deploys and config changes on graphs? | Deploy markers, version as a label/field, feature-flag state in events | Most incidents follow a change (Topic 03 §4.6) |
+| **Change correlation** | Can we see deploys and config changes on graphs? | Deploy markers, version as a label/field, feature-flag state in events | Most incidents follow a change (Topic 03 §4.8) |
 | **Incident tooling** | Do the tools work during the outage? | Status page and chat off the main infrastructure; break-glass access | Meta 2021: internal tools depended on the broken network (Topic 03 §4.3) |
 
 ### 2.8 Team and cost
