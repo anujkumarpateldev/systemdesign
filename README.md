@@ -98,8 +98,13 @@ Code lives in [`app/`](app/). It is deliberately small: Python + FastAPI, Postgr
 │   ├── 01-fundamentals/
 │   ├── 02-scalability/       # README.md = the full study doc
 │   └── ...
-└── app/                      # Snip, grows one topic at a time
+├── app/                      # Snip, grows one topic at a time
+└── web/                      # the web app, built from the READMEs
 ```
+
+## The web app
+
+The topics are also published as a learning site, **Field Manual** ([`web/`](web/)): a transit-map route through the topics, lesson progress, notes, diagrams and "ticket check" interview cards. It is built from these same README files, so editing the markdown updates the site. See [web/README.md](web/README.md) to run it locally or deploy it.
 
 ## How to use this repo
 

@@ -1,0 +1,17 @@
+{
+  "title": "System Design / Field Manual",
+  "repo": "https://github.com/anujkumarpateldev/systemdesign",
+  "branch": "main",
+  "lines": [
+    { "id": "found", "name": "Foundations", "letter": "F", "topics": ["01", "02", "03", "04"] },
+    { "id": "data", "name": "Data", "letter": "D", "topics": ["05", "06", "07", "08"] },
+    { "id": "prod", "name": "Production", "letter": "P", "topics": ["09", "10", "11"] }
+  ],
+  "defaultLine": "prod",
+  "shortNames": {
+    "05": "Consistency",
+    "07": "Sharding",
+    "08": "Queues",
+    "11": "Concurrency"
+  }
+}
