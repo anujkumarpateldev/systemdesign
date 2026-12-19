@@ -300,3 +300,43 @@ a.bar-cell:hover, .bar-btn:hover { background: var(--tint); }
   .frame { border: 0; }
   .ticket .ticket-a { display: block; }
 }
+
+/* ---------- AI assistant (ai-assistant.js), drawn on the blueprint ---------- */
+html[data-paper] ai-page-assistant,
+html[data-paper] .aia-explain-row {
+  --aia-accent: var(--ink);
+  --aia-accent-soft: var(--tint);
+  --aia-on-accent: var(--bg);
+  --aia-bg: var(--bg);
+  --aia-bg-alt: var(--panel);
+  --aia-text: var(--ink);
+  --aia-muted: var(--muted);
+  --aia-border: var(--ink);
+  --aia-bubble: var(--tint);
+  --aia-code-bg: var(--panel);
+  --aia-error: var(--prod-text);
+  --aia-shadow: 6px 6px 0 var(--gridA);
+  --aia-font: 'IBM Plex Mono', ui-monospace, monospace;
+}
+html[data-paper] .aia-explain-row { margin: 4px 0 0; }
+html[data-paper] .aia-explain-page {
+  border-radius: 0; border: 2px solid var(--ink); background: transparent; color: var(--ink);
+  font: 600 12px/1 'IBM Plex Mono', monospace; letter-spacing: .08em; text-transform: uppercase; padding: 10px 14px; min-height: 40px;
+}
+html[data-paper] .aia-explain-page:hover { background: var(--ink); color: var(--bg); }
+html[data-paper] .aia-hint { font-size: 11px; letter-spacing: .06em; color: var(--muted); opacity: 1; }
+html[data-paper] ai-page-assistant .aia-fab,
+html[data-paper] ai-page-assistant .aia-panel,
+html[data-paper] ai-page-assistant .aia-selection-btn,
+html[data-paper] ai-page-assistant .aia-msg,
+html[data-paper] ai-page-assistant input,
+html[data-paper] ai-page-assistant textarea,
+html[data-paper] ai-page-assistant button { border-radius: 0; }
+html[data-paper] ai-page-assistant .aia-fab { border: 2px solid var(--ink); letter-spacing: .08em; text-transform: uppercase; font-size: 12px; }
+html[data-paper] ai-page-assistant .aia-panel { border: 2px solid var(--ink); font-size: 13px; }
+html[data-paper] ai-page-assistant .aia-header { border-bottom: 2px solid var(--ink); }
+html[data-paper] ai-page-assistant .aia-title { font-family: 'IBM Plex Sans Condensed', sans-serif; font-size: 15px; letter-spacing: .1em; text-transform: uppercase; }
+html[data-paper] ai-page-assistant .aia-user { border: 1.5px solid var(--ink); background: var(--bg); }
+html[data-paper] ai-page-assistant .aia-assistant { border: 1.5px dashed var(--ink); background: var(--panel); }
+html[data-paper] ai-page-assistant .aia-selection-btn { border: 2px solid var(--ink); font-weight: 600; letter-spacing: .06em; }
+@media print { ai-page-assistant, .aia-explain-row { display: none !important; } }

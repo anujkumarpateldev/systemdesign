@@ -24,12 +24,16 @@ A topic counts as **issued** (filled station) once it has real content; the one-
 
 Which line a topic sits on (Foundations, Data, Production) and its short name on the map are set in [`site.config.json`](site.config.json). Topics not listed there go on the Production line.
 
+## AI assistant
+
+When the build has `AI_WORKER_URL` set, every page gets the AI assistant (Explain with AI, Explain selection, Ask AI chat), themed to the paper. Without it the assistant is left out. Setup and the Worker are in [`../ai-worker/README.md`](../ai-worker/README.md).
+
 ## Run it locally
 
 ```bash
 cd web
 npm install
-npm run build                       # writes web/dist
+npm run build                       # writes web/dist (AI_WORKER_URL=... npm run build to include the assistant)
 python3 -m http.server 4173 -d dist # open http://localhost:4173
 ```
 

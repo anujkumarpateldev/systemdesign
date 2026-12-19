@@ -8,6 +8,7 @@ on:
       - "app/README.md"
       - "README.md"
       - "web/**"
+      - "ai-worker/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -36,6 +37,13 @@ jobs:
         working-directory: web
       - run: npm run build
         working-directory: web
+        env:
+          # Public values (repository variables, not secrets). The AI assistant
+          # is left out of the site until AI_WORKER_URL is set. See ai-worker/README.md.
+          AI_WORKER_URL: ${{ vars.AI_WORKER_URL }}
+          TURNSTILE_SITE_KEY: ${{ vars.TURNSTILE_SITE_KEY }}
+      - name: Test AI worker
+        run: node --test ai-worker/test/*.test.js
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
