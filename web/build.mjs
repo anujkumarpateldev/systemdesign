@@ -14,6 +14,13 @@ const DIST = path.join(WEB, 'dist');
 const config = JSON.parse(fs.readFileSync(path.join(WEB, 'site.config.json'), 'utf8'));
 const REPO = (process.env.GITHUB_REPOSITORY ? `https://github.com/${process.env.GITHUB_REPOSITORY}` : config.repo).replace(/\/$/, '');
 const BRANCH = config.branch || 'main';
+// AI assistant (ai-assistant.js + the Cloudflare Worker in ai-worker/). Both values are public:
+// they come from the repo's GitHub Actions variables at build time. No URL, no assistant.
+const AI_WORKER_URL = (process.env.AI_WORKER_URL || '').trim().replace(/\/$/, '');
+const TURNSTILE_SITE_KEY = (process.env.TURNSTILE_SITE_KEY || '').trim();
+const aiTag = (prefix) => AI_WORKER_URL
+  ? `<script src="${prefix}assets/ai-assistant.js" defer data-worker="${esc(AI_WORKER_URL)}" data-content="main" data-title="h1" data-name="Field Manual assistant" data-turnstile="${esc(TURNSTILE_SITE_KEY)}"></script>`
+  : '';
 
 // ---------- helpers ----------
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -245,6 +252,7 @@ ${body}
 <div class="scrim" hidden></div>
 ${hasMermaid ? `<script src="${prefix}assets/vendor/mermaid.min.js" defer></script>` : ''}
 <script src="${prefix}assets/site.js" defer></script>
+${aiTag(prefix)}
 </body>
 </html>
 `;
@@ -380,3 +388,4 @@ homePage();
 topics.forEach(topicPage);
 labPage();
 console.log(`Built ${topics.length} topics (${topics.filter((t) => t.issued).length} issued), lab and home into ${path.relative(ROOT, DIST)}/`);
+console.log(AI_WORKER_URL ? `AI assistant: on (${AI_WORKER_URL})` : 'AI assistant: off (set AI_WORKER_URL to turn it on)');

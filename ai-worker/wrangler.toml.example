@@ -1,0 +1,39 @@
+# Optional: deploy worker.js with the Wrangler CLI instead of the dashboard.
+#   cp wrangler.toml.example wrangler.toml   (edit the values)
+#   npx wrangler login
+#   npx wrangler secret put DEEPSEEK_API_KEY
+#   npx wrangler deploy
+# Nothing secret belongs in this file.
+
+name = "systemdesign-ai"                 # Worker name, one per app
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://anujkumarpateldev.github.io"
+SITE_ORIGIN = "https://anujkumarpateldev.github.io"
+SITE_BASE_PATH = "/systemdesign/"
+CONTENT_SELECTOR = "main"
+SITE_NAME = "System Design Field Manual"
+SITE_ABOUT = "a study site that teaches system design from fundamentals to production for senior interviews."
+# SITE_TOPICS = "<what the assistant may help with>"
+# EXPLAIN_PROMPT = "<what Explain with AI should produce>"
+DEEPSEEK_MODEL = "deepseek-flash"
+MAX_TOKENS = "1200"
+
+# Per-visitor limit: 10 requests a minute per IP. Each app needs its own
+# namespace_id (any positive integer that is unique in your Cloudflare account).
+[[ratelimits]]
+name = "RATE_LIMIT_IP"
+namespace_id = "8201"
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+# Overall limit: 60 requests a minute for the whole app (per Cloudflare location).
+[[ratelimits]]
+name = "RATE_LIMIT_GLOBAL"
+namespace_id = "8202"
+  [ratelimits.simple]
+  limit = 60
+  period = 60
